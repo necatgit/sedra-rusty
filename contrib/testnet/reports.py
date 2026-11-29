@@ -257,6 +257,8 @@ def add_pool_sample(st, s, p):
     for pid, cur in s["pools"].items():
         last = st["pool_last"].get(pid)
         x = p["pool"].setdefault(pid, {"valid": 0, "invalid": 0, "reasons": {}})
+        if cur.get("reasons") is None:
+            x["reasons_unknown"] = True
         if last is not None:
             for k in ("valid", "invalid"):
                 if cur.get(k) is not None and last.get(k) is not None:
@@ -279,11 +281,13 @@ def sample_pool(api, pool_ids, t, timeout=3):
         return None
     out = {}
     for pid in pool_ids:
-        out[pid] = {"valid": metric(metrics, "miningcore_valid_shares_total", pid),
-                    "invalid": metric(metrics, "miningcore_invalid_shares_total", pid), "reasons": {}}
+        # a labelled Prometheus counter appears only after its first increment: no line means 0
+        out[pid] = {"valid": metric(metrics, "miningcore_valid_shares_total", pid) or 0,
+                    "invalid": metric(metrics, "miningcore_invalid_shares_total", pid) or 0, "reasons": None}
     for p in pools:
         if p.get("id") in out:
-            out[p["id"]]["reasons"] = {str(k): int(v) for k, v in (p.get("rejectReasons") or {}).items()}
+            if p.get("rejectReasons") is not None:  # older pool builds do not report reasons
+                out[p["id"]]["reasons"] = {str(k): int(v) for k, v in p["rejectReasons"].items()}
     return {"t": t, "pools": out}
 
 
@@ -310,6 +314,8 @@ def pool_blocks(api, pool_ids, start, end, timeout=5):
                 older = False
                 for b in items:
                     t = dt.datetime.fromisoformat(b["created"].replace("Z", "+00:00")).timestamp()
+                    if b.get("poolId", pid) != pid:  # the parent's list also holds its aux pools' blocks
+                        continue
                     if start <= t < end:
                         n += 1
                     elif t < start:
@@ -591,7 +597,8 @@ def page(rep, ver=""):
             reasons = ", ".join(f"{REASONS.get(r, split_name(r))}: {v:,}" for r, v in
                                 sorted(x["reasons"].items(), key=lambda kv: -kv[1]) if v)
             parts.append(f"{x['valid']:,} shares accepted, {x['invalid'] or 0:,} rejected"
-                         + (f" ({reasons})" if reasons else ""))
+                         + (f" ({reasons})" if reasons else
+                            " (this pool version does not report reasons)" if x.get("invalid") and x.get("reasons_unknown") else ""))
         if x.get("blocks_found") is not None:
             parts.append(f"{x['blocks_found']:,} blocks found")
         if parts:

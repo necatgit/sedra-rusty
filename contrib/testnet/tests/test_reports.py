@@ -63,6 +63,56 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(p["pool"]["x"]["reasons"]["LowDifficultyShare"], 2 + 1 + 0)
 
 
+class FakePoolTest(unittest.TestCase):
+    """The pool API as the testnet pool answered on 2026-11-29: no invalid-share line while it is 0, no
+    rejectReasons, and the parent's block list holding the ZKas aux pool's blocks too."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        blocks = [
+            {"poolId": "p-zkas", "created": "2026-11-27T19:18:10.43698Z"},
+            {"poolId": "p", "created": "2026-11-27T19:18:10.421987Z"},
+            {"poolId": "p", "created": "2026-11-27T13:00:00Z"},
+            {"poolId": "p", "created": "2026-11-26T10:00:00Z"},
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/metrics":
+                    body = 'miningcore_shares_total{pool="p"} 189\nminingcore_valid_shares_total{pool="p"} 189\n'
+                elif self.path == "/api/pools":
+                    body = json.dumps({"pools": [{"id": "p", "totalBlocks": 227}, {"id": "p-sedra"}, {"id": "p-zkas"}]})
+                elif self.path.startswith("/api/pools/p/blocks?page=0"):
+                    body = json.dumps(blocks)
+                elif "/blocks?page=0" in self.path:
+                    body = json.dumps([b for b in blocks if self.path.startswith(f"/api/pools/{b['poolId']}/")])
+                else:
+                    body = "[]"
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.api = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def test_sample_and_blocks(self):
+        ids = {"p": "KAS", "p-sedra": "SDR", "p-zkas": "ZKas"}
+        s = reports.sample_pool(self.api, ids, 100)
+        self.assertEqual(s["pools"]["p"], {"valid": 189, "invalid": 0, "reasons": None})
+        self.assertEqual(s["pools"]["p-sedra"]["valid"], 0)
+        found = reports.pool_blocks(self.api, list(ids), t(27, 12), t(28, 0))
+        self.assertEqual(found, {"p": 2, "p-sedra": 0, "p-zkas": 1})  # 13:00 and 19:18; the ZKas block not as KAS
+        self.assertIsNone(reports.sample_pool("http://127.0.0.1:9", ids, 100, timeout=1))
+
+
 class ReportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
