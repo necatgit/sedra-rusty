@@ -40,8 +40,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter, deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import reports  # noqa: E402  (12-hour reports, next to this file)
 
 STATE = ".status-state.json"
 ASSETS = "status_assets"
@@ -503,8 +507,16 @@ def build(a):
                                       for r in reversed(shared_recent)]},
     }
     status["criteria"] = criteria_status(status, st, a, load_criteria(a.criteria))
-
     ver = copy_assets(a.out)
+    latest = None
+    try:  # a report problem must never stop the status page
+        sample = reports.sample_pool(a.pool_api, reports.pool_ids_of(a), t_now) if a.pool_api else None
+        latest = reports.update(a, status, status["criteria"], read_new, a.out, sample, ver)
+    except Exception as exc:  # noqa: BLE001
+        print(f"reports: {exc!r}", file=sys.stderr)
+    status["latest_report"] = ({"id": latest["id"], "url": f"{reports.DIR}/{latest['id']}.html",
+                                "period": latest["period"], "summary": reports.headline(latest)} if latest else None)
+
     write_atomic(os.path.join(a.out, "status.json"), json.dumps(status, indent=1))
     write_atomic(os.path.join(a.out, "index.html"), render(status, a, phase_key, hash_series, ver))
     write_atomic(state_path, json.dumps(st))
@@ -552,7 +564,8 @@ def publish(out, target):
             ["ssh", "-S", sock, "-O", "check", "vps"], capture_output=True).returncode != 0):
         print(f"not published: no live SSH master on {sock} (sedra-testnet-link.service down?)")
         return
-    files = [os.path.join(out, ASSETS), os.path.join(out, "status.json"), os.path.join(out, "index.html")]
+    files = [os.path.join(out, ASSETS), os.path.join(out, reports.DIR), os.path.join(out, "status.json"),
+             os.path.join(out, "index.html")]
     subprocess.run(["rsync", "-rt", "--delay-updates", "--chmod=D755,F644", "--timeout=30", *files, target], check=True)
 
 
@@ -622,6 +635,73 @@ def coin_tree(v, zkas):
             f'<figcaption>{caption}</figcaption></figure>')
 
 
+def eta_text(info):
+    """A phase step's time line: reached, or the estimate with its basis."""
+    if info["reached"]:
+        return ("reached " + utc(info["unix"])) if info["unix"] else "reached"
+    if info["basis"] == "rate" and info["unix"]:
+        return f"estimated about {utc(info['unix'])} (recent block rate)"
+    if info["basis"] == "plan" and info["unix"]:
+        return f"planned about {utc(info['unix'])} (one block per second)"
+    if info["basis"] == "stalled":
+        return "no estimate while the chain is paused"
+    return "estimated once the block rate is measured"
+
+
+def stepper(s):
+    """The phases as a row of steps (a column on phones), the current one highlighted. Same wording as sedra-project
+    testnet/EXPLAINER.md "The phases"."""
+    cs, ban, act = s["chain_start"], s["ban_start_eta"], s["activation_eta"]
+    started = cs["started"]
+    data_time = s["data_time"] or s["generated"]
+    if act["reached"] and act["unix"]:
+        end_unix = act["unix"] + TWO_WEEKS
+        day = (data_time - act["unix"]) / 86400
+        run_time = (f"day {min(day, 14):.1f} of 14 · earliest end {utc(end_unix)}" if day < 14 else
+                    f"two weeks reached {utc(end_unix)}")
+        current = 4 if day < 14 else 5
+    else:
+        run_time = (f"earliest end about {utc(act['unix'] + TWO_WEEKS)} (activation + 14 days)" if act["unix"] else
+                    "earliest end: activation + 14 days")
+        current = 2 if ban["reached"] else 1
+    first_t = cs["unix"]
+    steps = [
+        ("Native phase", "from the start on 2026-11-27: normal Sedra mining with CPUs",
+         ("started " + utc(first_t)) if started and first_t else "started" if started else
+         (f"starts {utc(first_t)}" if first_t else "starts with the first block")),
+        ("Ban active", f"DAA score {s['ban_start']:,}: the self-parent ban takes effect", eta_text(ban)),
+        ("Merged mining active", f"DAA score {s['activation']:,}: merged-mined blocks become valid; native mining "
+         "goes on", eta_text(act)),
+        ("Two-week run", "at least two weeks of running after activation", run_time),
+        ("Public report", "criterion by criterion, with the evidence; only if it passes is a mainnet plan discussed",
+         "after the run"),
+    ]
+    items = []
+    for i, (name, what, when) in enumerate(steps, 1):
+        cls = "done" if i < current or (i == 3 and act["reached"]) else "now" if i == current else "next"
+        if i == 1 and not started:
+            cls = "next"
+        items.append(f'<li class="step {cls}"{" aria-current=\"step\"" if cls == "now" else ""}>'
+                     f'<span class="step-n">{i}</span><div><b>{html.escape(name)}</b>'
+                     f'<div class="step-what">{html.escape(what)}</div><div class="step-when">{html.escape(when)}</div>'
+                     f'</div></li>')
+    return f'<section class="stepper" aria-label="Phases of the testnet"><ol>{"".join(items)}</ol></section>'
+
+
+def latest_card(s):
+    """The newest 12-hour report, in short, with a link to it."""
+    r = s.get("latest_report")
+    if not r:
+        return ('<section class="panel latest-report"><h2>12-hour reports</h2><p class="muted">The first report is '
+                f'written at the next 00:00 or 12:00 UTC. <a href="{reports.DIR}/">All reports</a></p></section>')
+    p = r["period"]
+    lines = "".join(f"<li>{html.escape(x)}</li>" for x in r["summary"])
+    return (f'<section class="panel latest-report"><h2>Latest 12-hour report</h2>'
+            f'<p class="muted small">{html.escape(utc(p["start"]))} to {html.escape(utc(p["end"]))}</p>'
+            f'<ul>{lines}</ul><p><a href="{html.escape(r["url"])}">Read the report</a> · '
+            f'<a href="{reports.DIR}/">all reports</a></p></section>')
+
+
 def explainer(s, links):
     """Plain-language "What is this?" for people who are not developers. Same text as sedra-project
     testnet/EXPLAINER.md, which owns it: change it there first, then here. The DAA scores come from the arguments; the
@@ -671,6 +751,8 @@ Native mining goes on.</li>
 <li><b>A public report</b>, criterion by criterion, with the evidence. Only if the testnet passes do the Sedra team and
 this project talk about a mainnet plan.</li>
 </ol>
+<p>Every 12 hours (00:00 and 12:00 UTC) the status page publishes a short report in plain words on what happened:
+<a href="{reports.DIR}/">reports</a>.</p>
 <p><b>The old Go node (<code>old-go</code>)</b> runs Sedra's current software, never upgraded. It should follow the
 chain until the first merged-mined block and then stop. That shows what happens to any node that does not upgrade.</p>
 </details>
@@ -808,7 +890,8 @@ def render(s, a, phase_key, hash_series, ver):
     rate = f"{s['daa_per_second']:.2f}" if s["daa_per_second"] else "-"
     seeds = "".join(f"<li><code>{e(x)}</code></li>" for x in s["seeds"]) or "<li class=muted>public seed addresses follow</li>"
     pool = f"<code>{e(s['pool'])}</code>" if s["pool"] else '<span class="muted">public pool address follows</span>'
-    report = f'<a href="{e(a.report_url)}">Daily reports</a>' if a.report_url else ""
+    report = f'<a href="{reports.DIR}/">12-hour reports</a>' + (
+        f' · <a href="{e(a.report_url)}">report a problem (#13)</a>' if a.report_url else "")
     h24 = s["blocks_last_24h"]
     h1 = s["blocks_last_hour"]
     merged_share_1h = 100 * h1.get("merged", 0) / max(1, sum(h1.values()))
@@ -856,7 +939,7 @@ is the first 8 bytes of its parent's hash.</p>
 <div class="top-inner">
 <a class="brand" href="{e(links['home_url'])}" title="Back to puddlepool.com"><span class="halo"><img src="{ASSETS}/logo.svg{v}" alt=""></span>
 <span class="brand-text"><span class="brand-name">puddlepool.com</span><span class="brand-badge">Sedra testnet status</span></span></a>
-<nav class="top-nav"><a href="#about">What is this?</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#nodes">Nodes</a>
+<nav class="top-nav"><a href="#about">What is this?</a><a href="{reports.DIR}/">Reports</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#nodes">Nodes</a>
 <a href="{e(links['home_url'])}">← puddlepool.com</a>
 <button type="button" class="theme-btn" id="theme-btn" hidden aria-label="Switch light or dark theme">◐</button></nav>
 </div></header>
@@ -870,6 +953,7 @@ with Kaspa testnet-10 as the parent chain. Native CPU blocks first, then merged-
 · refreshes every minute · <a href="status.json">status.json</a>{' · ' + report if report else ''}</p></div>
 <div class="phase-chip"><span class="dot"></span>{e(s['phase'])}</div>
 </section>
+{stepper(s)}
 {stale}
 {explainer(s, links)}
 <section class="grid4">
@@ -879,6 +963,7 @@ with Kaspa testnet-10 as the parent chain. Native CPU blocks first, then merged-
 <div class="card"><div class="card-label">Nodes up</div><div class="big">{ok_nodes} / {len(s['nodes'])}</div><div class="muted small">peers per node: {', '.join(map(str, peers)) or '-'}</div></div>
 </section>
 {start_card()}
+{latest_card(s)}
 <section class="grid2">
 {countdown("Self-parent ban starts", s['ban_start'], s['ban_start_eta'], "ban")}
 {countdown("Merged mining activates", s['activation'], s['activation_eta'], "act")}
@@ -955,6 +1040,9 @@ def main():
     ap.add_argument("--start-time", default="", help="announced chain start in UTC, e.g. 2026-11-27T10:00:00Z: a "
                     "countdown to it until the first block")
     ap.add_argument("--criteria", default="", help="operator JSON for criteria 4-7 (see status_assets/criteria.example.json)")
+    ap.add_argument("--pool-api", default="", help="the testnet pool's local API for the 12-hour reports' share "
+                    "counts and found blocks, read only, e.g. http://127.0.0.1:4100")
+    ap.add_argument("--pool-id", default="", help="the testnet pool's id in that API, e.g. kas-tn10-sdr-testnet")
     ap.add_argument("--publish", default="", help="rsync target, e.g. testnetlink@host:/ (a restricted key, see README)")
     for k, v in DEFAULTS.items():
         ap.add_argument("--" + k.replace("_", "-"), dest=k, default="", help=f"link (default {v})")

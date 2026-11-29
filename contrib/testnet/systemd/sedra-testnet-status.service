@@ -2,7 +2,8 @@
 # Called every minute by sedra-testnet-status.timer. Runs on the monitor host (at home); --publish copies the page to
 # the public web host (the VPS, testnet.puddlepool.com) with a key that the VPS restricts to its web directory
 # (README.md, "Status page"). Without --publish, any static web server on this host can serve /var/www/sedra-testnet.
-# Fill in the seed addresses, the pool and the VPS at launch. Needs Python 3.12 or newer, and rsync for --publish.
+# Fill in the seed addresses, the pool and the VPS at launch. reports.py (12-hour reports) must sit next to
+# status_page.py; --pool-api reads the testnet pool's local API (read only) for the reports' share counts. Needs Python 3.12 or newer, and rsync for --publish.
 # 2026-11-27, public testnet (corrected the same day; an earlier note said seed2 only): --seed puddlepool.com:22211
 # --seed 62.83.121.25:22211 --pool stratum+tcp://puddlepool.com:15555. seed1 and the pool only by the name
 # puddlepool.com, never by IP or another host name.
@@ -22,6 +23,7 @@ ExecStart=/usr/bin/python3 /opt/sedra-testnet/status_page.py /var/lib/sedra-test
   --software "old-go=Go sedrad v2.0.0" --about "seed1=public seed, mines" --about "seed2=independent public seed" \
   --about "old-go=unchanged control node" --start-time 2026-11-27T10:00:00Z \
   --report-url https://github.com/necatgit/sedra-project/issues/13 --criteria /etc/sedra-testnet/criteria.json \
+  --pool-api http://127.0.0.1:4100 --pool-id kas-tn10-sdr-testnet \
   --publish testnetlink@<vps>:/
 Nice=10
 MemoryMax=256M
