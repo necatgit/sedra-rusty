@@ -618,7 +618,8 @@ def page(rep, ver=""):
                           "gave both a Sedra and a ZKas block.")
     n_pay = rep["distinct_payout_addresses"]
     people = [f"Blocks were paid to {num(n_pay)} different address{'' if n_pay == 1 else 'es'} (addresses not shown).",
-              (f"{num(rep['distinct_coinbase_tags'])} different miner or pool tags in the blocks."
+              ("One miner or pool tag in the blocks." if rep["distinct_coinbase_tags"] == 1 else
+               f"{num(rep['distinct_coinbase_tags'])} different miner or pool tags in the blocks."
                if rep["distinct_coinbase_tags"] else "No block carried a miner or pool tag.")]
     peak = max((n["peers_max"] or 0 for n in rep["nodes"]), default=0)
     if peak:
