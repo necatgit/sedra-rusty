@@ -607,6 +607,9 @@ def page(rep, ver=""):
         pool_items.append("Share counts are recorded from "
                           + (e(utc(pl["shares_since"])) if pl["shares_since"] else "the first sample of the pool")
                           + " on; this period has none.")
+    if any(x.get("blocks_found") for x in pl["by_pool"].values()):
+        pool_items.append("These counts include every miner at the testnet pool, the operator's own test miners too; "
+                          "they do not say how many people took part.")
     pool_items.append(f"Blocks with a Sedra merged-mining tag in their own coinbase after the ban start: "
                       f"{rep['sdm1_after_ban_start']} (must stay 0).")
     zk = rep["zkas_blocks"]
