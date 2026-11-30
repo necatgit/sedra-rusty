@@ -198,6 +198,26 @@ class ReportTest(unittest.TestCase):
         self.assertIn("of 14", crit[8]["note"])
         self.assertEqual(last["sdm1_after_ban_start"], 0)
 
+    def test_partial_share_period_and_one_address(self):
+        fixtures.make(self.mon, "ban", step=20)
+        run_page(self.mon, self.www)
+        rep = self.reports()[max(self.reports())]
+        start = rep["period"]["start"]
+        rep["pool"] = {"shares_recorded": True, "shares_since": start + 9 * H,
+                       "by_pool": {"p": {"coin": "KAS", "valid": 0, "invalid": 0, "reasons": {},
+                                         "reasons_unknown": True, "blocks_found": 0}}}
+        rep["distinct_payout_addresses"] = 1
+        text = reports.page(rep)
+        self.assertIn("Share counts cover only part of this period", text)
+        self.assertIn("Blocks were paid to one address (not shown).", text)
+        self.assertNotIn("1 different address", text)
+        # sampling started before the period: no partial note; several addresses keep the plural
+        rep["pool"]["shares_since"] = start - H
+        rep["distinct_payout_addresses"] = 3
+        text = reports.page(rep)
+        self.assertNotIn("cover only part", text)
+        self.assertIn("Blocks were paid to 3 different addresses", text)
+
 
 class StepperTest(unittest.TestCase):
     def setUp(self):

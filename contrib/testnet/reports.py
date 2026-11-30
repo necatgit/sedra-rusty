@@ -607,6 +607,9 @@ def page(rep, ver=""):
         pool_items.append("Share counts are recorded from "
                           + (e(utc(pl["shares_since"])) if pl["shares_since"] else "the first sample of the pool")
                           + " on; this period has none.")
+    elif pl["shares_since"] and pl["shares_since"] > rep["period"]["start"]:
+        pool_items.append("Share counts cover only part of this period: they are recorded from "
+                          + e(utc(pl["shares_since"])) + " on.")
     if any(x.get("blocks_found") for x in pl["by_pool"].values()):
         pool_items.append("These counts include every miner at the testnet pool, the operator's own test miners too; "
                           "they do not say how many people took part.")
@@ -617,7 +620,8 @@ def page(rep, ver=""):
         pool_items.append(f"ZKas test chain: {num(sum(zk.values()))} blocks; {num(rep['shared_parents'])} Kaspa blocks "
                           "gave both a Sedra and a ZKas block.")
     n_pay = rep["distinct_payout_addresses"]
-    people = [f"Blocks were paid to {num(n_pay)} different address{'' if n_pay == 1 else 'es'} (addresses not shown).",
+    people = [("Blocks were paid to one address (not shown)." if n_pay == 1 else
+               f"Blocks were paid to {num(n_pay)} different addresses (addresses not shown)."),
               ("One miner or pool tag in the blocks." if rep["distinct_coinbase_tags"] == 1 else
                f"{num(rep['distinct_coinbase_tags'])} different miner or pool tags in the blocks."
                if rep["distinct_coinbase_tags"] else "No block carried a miner or pool tag.")]
