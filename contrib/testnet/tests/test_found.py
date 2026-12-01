@@ -55,6 +55,31 @@ class GroupTest(unittest.TestCase):
         # no payout script reaches the rows
         self.assertNotIn("abababab", json.dumps(f["rows"]))
 
+    def test_rows_carry_the_blocks_own_time(self):
+        # the monitor reads many blocks at once: unix_time is the same reading for all of them, the header time is not
+        a = "aa" * 8
+        reading = T + 100
+        sedra = [row(reading, "s1" * 32, 500, "native", "00" * 8) | {"timestamp_ms": str((T + 10) * 1000)},
+                 row(reading, "s2" * 32, 501, "merged", a) | {"timestamp_ms": str((T + 70) * 1000)}]
+        kas = [{"hash": "bb" * 8 + "11" * 24, "height": 9000, "t": T + 40, "status": "confirmed"},
+               {"hash": a + "22" * 24, "height": 9001, "t": T + 70, "status": "confirmed"}]
+        f = status_page.found_blocks(sedra, [], kas, T)
+        self.assertEqual([(r["label"], r["t"]) for r in f["rows"]],
+                         [("KAS + SDR", T + 70), ("KAS", T + 40), ("SDR native", T + 10)])  # interleaved, not lumped
+
+    def test_kas_newer_than_the_monitor_waits(self):
+        a, b = "aa" * 8, "bb" * 8
+        sedra = [row(T + 100, "s1" * 32, 500, "merged", a)]
+        kas = [{"hash": a + "11" * 24, "height": 1, "t": T + 99, "status": "pending"},
+               {"hash": b + "11" * 24, "height": 2, "t": T + 120, "status": "pending"}]  # its Sedra block not read yet
+        f = status_page.found_blocks(sedra, [], kas, T, until=T + 100)
+        self.assertEqual([r["label"] for r in f["rows"]], ["KAS + SDR"])
+        self.assertEqual((f["waiting"], f["counts"]["kas"]), (1, 1))
+        self.assertEqual(f["pairs"], {"sdr_merged": 1, "sdr_merged_with_kas": 1, "kas": 1, "kas_with_sdr": 1,
+                                      "kas_with_zkas": 0})
+        f = status_page.found_blocks(sedra, [], kas, T)  # without a limit every pool block is shown
+        self.assertEqual((f["waiting"], f["counts"]["kas"]), (0, 2))
+
     def test_every_filter_keeps_rows(self):
         sedra = [row(T + i, f"{i:064x}", 1000 + i, "native", "00" * 8) for i in range(100)]
         sedra.append(row(T - 50, "e" * 64, 900, "merged", "ee" * 8))

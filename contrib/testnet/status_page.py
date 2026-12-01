@@ -395,12 +395,22 @@ def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=20):
 FOUND_CATS = ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared")
 
 
-def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_cat=FOUND_PER_CAT):
+def block_time(b):
+    """A block's own time: its header timestamp, else the time the monitor saw it (its unix_time is the monitor's
+    reading, the same for every block of one reading)."""
+    ms = b.get("timestamp_ms")
+    return int(ms) // 1000 if ms and ms.isdigit() and int(ms) > 0 else int(b["unix_time"])
+
+
+def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_cat=FOUND_PER_CAT, until=None):
     """Blocks found since `since`, one row per piece of work. A merged-mined block's nonce is the first 8 bytes of its
     Kaspa parent's hash (the monitor's `nonce` column holds them as hex), and a Kaspa block found by the pool has that
     parent hash itself: so a Sedra block, a ZKas block and a pool Kaspa block with the same 16 hex digits come from one
-    share. Native blocks are their own rows. Returns the counts per filter and the rows to show: the newest `top`, plus
-    the newest `per_cat` of every filter, so each filter has rows. Hashes, scores and times only."""
+    share. Native blocks are their own rows; every row carries its blocks' own time (header timestamp), so rows of
+    the three coins interleave as they were found. A pool Kaspa block newer than `until` (the monitor's last reading)
+    is held back: its Sedra and ZKas blocks may not be read yet, and it would look like a Kaspa block alone. Returns
+    the counts per filter, the rows to show (the newest `top`, plus the newest `per_cat` of every filter, so each
+    filter has rows) and how many Kaspa blocks wait. Hashes, scores and times only."""
     groups = {}
 
     def group(key, t):
@@ -410,9 +420,9 @@ def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_ca
 
     for coin, rows in (("sdr", sedra_rows), ("zkas", zkas_rows)):
         for b in rows:
-            t = int(b["unix_time"])
-            if t < since:
+            if int(b["unix_time"]) < since:
                 continue
+            t = block_time(b)
             merged = b["kind"] == "merged" and b.get("nonce")
             g = group(("p", b["nonce"]) if merged else (coin, b["hash"]), t)
             if merged:
@@ -420,15 +430,30 @@ def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_ca
             if g[coin] is None or (merged and g[coin]["kind"] != "merged"):
                 g[coin] = {"hash": b["hash"], "daa": int(b["daa_score"]), "kind": b["kind"],
                            "tag": tag(b.get("extra_data", "")), "red": b.get("red") == "1"}
+    waiting = 0
     for k in kas_blocks or []:
         if k["t"] < since:
+            continue
+        if until is not None and k["t"] > until:
+            waiting += 1
             continue
         g = group(("p", k["hash"][:16]), k["t"])
         g["parent"] = k["hash"][:16]
         g["kas"] = {"hash": k["hash"], "height": k["height"], "status": k["status"]}
     rows = []
-    counts = Counter()
+    counts, pairs = Counter(), Counter()
     for g in groups.values():
+        # how often one share counted for more than one coin, for the text: measured, not assumed
+        if g["sdr"] and g["sdr"]["kind"] == "merged":
+            pairs["sdr_merged"] += 1
+            pairs["sdr_merged_with_kas"] += bool(g["kas"])
+        if g["zkas"] and g["zkas"]["kind"] == "merged":
+            pairs["zkas_merged"] += 1
+            pairs["zkas_merged_with_kas"] += bool(g["kas"])
+        if g["kas"]:
+            pairs["kas"] += 1
+            pairs["kas_with_sdr"] += bool(g["sdr"])
+            pairs["kas_with_zkas"] += bool(g["zkas"])
         coins = [c for c in ("kas", "sdr", "zkas") if g[c]]
         native = len(coins) == 1 and g[coins[0]].get("kind") == "native"
         cats = ["all"]
@@ -452,7 +477,8 @@ def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_ca
             g["top"] = i < top
             show.append(g)
             shown.update(cats)
-    return {"counts": {c: counts.get(c, 0) for c in FOUND_CATS}, "rows": show}
+    return {"counts": {c: counts.get(c, 0) for c in FOUND_CATS}, "rows": show, "waiting": waiting,
+            "pairs": dict(pairs)}
 
 
 def count_agreement(path, st):
@@ -693,10 +719,15 @@ def build(a):
     if a.pool_api and a.pool_id:
         kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since)
         pool_now = pool_activity(a.pool_api, a.pool_id, a.own_worker, st, t_now)
-    found = found_blocks(recent, zrecent, kas_blocks, found_since)
+    # the monitor's last readings of both chains: a pool Kaspa block newer than that waits for the next run (the pool
+    # records a block after it has submitted the Sedra and ZKas blocks of the same share, so an older one is matched)
+    seen = [max((int(b["unix_time"]) for b in rows), default=0) for rows in (recent, zrecent) if rows]
+    found = found_blocks(recent, zrecent, kas_blocks, found_since, until=min(seen) if seen else None)
     found_status = {
         "since": found_since,
         "kas_known": kas_blocks is not None,
+        "kas_waiting": found["waiting"],
+        "pairs": found["pairs"],
         "counts": found["counts"],
         "rows": [{"unix_time": g["t"], "parent_prefix": g["parent"], "coins": g["coins"], "label": g["label"],
                   "filters": g["cats"], "newest": g["top"],
@@ -920,6 +951,10 @@ def found_panel(s, v):
         for r in f["rows"]) or '<tr><td colspan="5" class="muted">No blocks in this window yet.</td></tr>'
     kas_note = ("" if f["kas_known"] else
                 " Kaspa testnet-10 blocks come from the testnet pool's API, which this page could not read just now.")
+    if f.get("kas_waiting"):
+        n = f["kas_waiting"]
+        kas_note += (f" {n:,} newer Kaspa block{'s' if n != 1 else ''} of the pool appear{'' if n != 1 else 's'} with the "
+                     "next update, once the monitor has read the Sedra and ZKas chains that far.")
     return f"""<section id="found" class="panel"><h2>Blocks found</h2>
 <p class="found-intro">One piece of mining work, one row. The testnet pool checks each Kaspa testnet-10 share against each
 chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. The Kaspa
@@ -931,7 +966,7 @@ and ZKas blocks come from shares that are not Kaspa blocks, and that all three a
 not for this testnet.</i></p>
 <div class="chips" role="group" aria-label="Filter the blocks">{chips}</div>
 <p class="muted small">Counts since {utc(f["since"])} (up to the last 3 h). Rows are matched by the Kaspa parent: a
-merged-mined block's nonce is the first 8 bytes of its parent's hash. Times in UTC. The ZKas chain is the pool's private
+merged-mined block's nonce is the first 8 bytes of its parent's hash. Times are the blocks' own timestamps, in UTC. The ZKas chain is the pool's private
 test chain.{kas_note}</p>
 <div class="scroll"><table class="found"><thead><tr><th>found</th><th>work gave</th><th>Kaspa testnet-10</th><th>Sedra testnet</th><th>ZKas (test)</th></tr></thead>
 <tbody>{rows}</tbody></table></div>
