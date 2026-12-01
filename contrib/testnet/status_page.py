@@ -26,11 +26,14 @@ blocks native and merged-mined (all time, last 24 h, per day, per coinbase tag);
 and 8 from the monitor's data, 4 to 7 from the operator's `--criteria` file); how to join (guide, faucet, release,
 checksums, seeds, pool); "Blocks found" of the last 3 h, one row per piece of mining work (a Sedra, a ZKas and a
 Kaspa testnet-10 block of the testnet pool from one share are one row, matched by the Kaspa parent; `--pool-api`
-and `--pool-id` add the pool's Kaspa blocks) with filter counters. Not shown on purpose: payout scripts (only how many distinct ones),
+and `--pool-id` add the pool's Kaspa blocks) with filter counters; "At the pool now" (connected miners, the operator's own
+test miner by worker name, `--own-worker`, apart from other miners, and a notice when merged mining is active but nobody
+mines at the pool). Not shown on purpose: payout scripts (only how many distinct ones), miner addresses and worker names,
 node errors (they can contain addresses) and anything about hosts beyond the seed and pool addresses given.
 
 blocks.csv grows by about 86,400 rows a day, so it and agreement.csv are read incrementally: a small state file in the
-output directory keeps the byte offsets and the counters. Delete it to recount from the start.
+output directory keeps the byte offsets, the counters and one-minute buckets of the last 24 h (payout scripts only as
+short digests). Delete it to recount from the start.
 """
 import argparse
 import csv
@@ -44,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from collections import Counter, deque
 
@@ -56,6 +60,10 @@ RECENT = 30
 FOUND_TOP = 25  # rows of the blocks-found list under "All"
 FOUND_PER_CAT = 10  # at least this many rows for every other filter
 FOUND_WINDOW = 3 * 3600  # the list and its counters: the last 3 h (cut to what the tail of blocks.csv holds)
+DAY = 86400
+WINDOW_BOOTSTRAP_BYTES = 64_000_000  # once, for a state file from before the 24 h windows: about a day of blocks.csv
+POOL_IDLE = 600  # no share at the testnet pool for this long: "no miner is mining at the pool right now"
+OWN_WORKERS = ("operator", "actcheck")  # worker names of the operator's own test miners (--own-worker replaces them)
 STALE_SECONDS = 300
 RATE_WINDOW = 1800  # seconds of blocks the DAA rate is measured over: recent enough not to carry the start-up burst
 RATE_MIN_SPAN = 600  # a rate needs at least this much of the window, otherwise the ETA stays on the plan
@@ -153,7 +161,63 @@ def fresh_state():
     return {"offset": 0, "header": None, "kinds": {}, "tags": {}, "days": {}, "first_merged": None, "sdm1": [],
             "after_activation": {}, "reached": {}, "agree_offset": 0, "agree_header": None, "first_miss": {},
             "zkas_offset": 0, "zkas_header": None, "zkas_kinds": {}, "zkas_days": {},
-            "shared_offset": 0, "shared_header": None, "shared_count": 0, "shared_first": None}
+            "shared_offset": 0, "shared_header": None, "shared_count": 0, "shared_first": None,
+            "w24": {}, "zw24": {}, "w24_ready": False, "zw24_ready": False,
+            "pool_valid": None, "pool_share_t": None, "pool_seen_t": None}
+
+
+def window_add(win, b, full=True):
+    """Counts one block row into its one-minute bucket of a rolling 24 h window (kept in the state, so the "last 24 h"
+    counts never depend on how much of the file a tail read covers). Payout scripts are kept only as short digests,
+    to count distinct ones."""
+    t = int(b["unix_time"])
+    w = win.setdefault(str(t - t % 60), {"k": {}} | ({"t": {}, "p": []} if full else {}))
+    w["k"][b["kind"]] = w["k"].get(b["kind"], 0) + 1
+    if full:
+        tg = tag(b.get("extra_data") or "") or "(none)"
+        w["t"][tg] = w["t"].get(tg, 0) + 1
+        if b.get("payout_script"):
+            d = hashlib.sha256(b["payout_script"].encode()).hexdigest()[:12]
+            if d not in w["p"]:
+                w["p"].append(d)
+
+
+def window_bootstrap(path, st, okey, wkey, t_now, full=True):
+    """Fills a window once from the rows before the stored offset (a state file written before the windows existed);
+    the rows after the offset come through read_new as usual, so no row is counted twice."""
+    rkey = wkey + "_ready"
+    if st.get(rkey):
+        return
+    st[rkey] = True
+    end = st.get(okey) or 0
+    if not end or not os.path.exists(path):
+        return
+    with open(path, "rb") as f:
+        header = f.readline().decode()
+        start = max(f.tell(), end - WINDOW_BOOTSTRAP_BYTES)
+        f.seek(start)
+        data = f.read(end - start).decode(errors="replace")
+    if start > len(header):
+        data = data.split("\n", 1)[1] if "\n" in data else ""
+    for b in csv.DictReader(io.StringIO(header + data)):
+        if b.get("unix_time") and int(b["unix_time"]) >= t_now - DAY:
+            window_add(st[wkey], b, full)
+
+
+def window_prune(win, t_now):
+    for k in [k for k in win if int(k) + 60 <= t_now - DAY]:
+        del win[k]
+
+
+def window_sum(win, t_now):
+    """Kinds, tags and distinct payout digests of the buckets that overlap the last 24 h."""
+    kinds, tags, pays = Counter(), Counter(), set()
+    for k, w in win.items():
+        if int(k) + 60 > t_now - DAY:
+            kinds.update(w["k"])
+            tags.update(w.get("t", {}))
+            pays.update(w.get("p", []))
+    return kinds, tags, len(pays)
 
 
 def load_state(path):
@@ -185,19 +249,23 @@ def read_new(path, st, okey, hkey):
     return list(csv.DictReader(io.StringIO(st[hkey] + "\n" + data[:end].decode(errors="replace"))))
 
 
-def count_blocks(path, st, a, ban_start):
+def count_blocks(path, st, a, ban_start, t_now):
+    window_bootstrap(path, st, "offset", "w24", t_now)
     new = read_new(path, st, "offset", "header")
     if new is None:  # blocks.csv replaced: recount everything
         keep = {k: st[k] for k in ("agree_offset", "agree_header", "first_miss", "zkas_offset", "zkas_header",
                                    "zkas_kinds", "zkas_days", "shared_offset", "shared_header", "shared_count",
-                                   "shared_first")}
+                                   "shared_first", "zw24", "zw24_ready", "pool_valid", "pool_share_t",
+                                   "pool_seen_t")}
         st.clear()
-        st.update(fresh_state() | keep)
+        st.update(fresh_state() | keep | {"w24_ready": True})
         new = read_new(path, st, "offset", "header") or []
     for b in new:
         k = b["kind"]
         daa = int(b["daa_score"])
         st["kinds"][k] = st["kinds"].get(k, 0) + 1
+        if int(b["unix_time"]) >= t_now - DAY:
+            window_add(st["w24"], b)
         key = f"{tag(b['extra_data']) or '(none)'}|{k}"
         st["tags"][key] = st["tags"].get(key, 0) + 1
         d = dt.datetime.fromtimestamp(int(b["unix_time"]), dt.timezone.utc).strftime("%Y-%m-%d")
@@ -214,15 +282,18 @@ def count_blocks(path, st, a, ban_start):
             st["sdm1"] = (st["sdm1"] + [{"hash": b["hash"], "daa_score": daa}])[-20:]
 
 
-def count_zkas(path, st):
+def count_zkas(path, st, t_now):
     """ZKas blocks (monitor --zkas, zkas_blocks.csv): kinds and per day, read incrementally like blocks.csv."""
+    window_bootstrap(path, st, "zkas_offset", "zw24", t_now, full=False)
     new = read_new(path, st, "zkas_offset", "zkas_header")
     if new is None:
-        st.update(zkas_offset=0, zkas_header=None, zkas_kinds={}, zkas_days={})
+        st.update(zkas_offset=0, zkas_header=None, zkas_kinds={}, zkas_days={}, zw24={}, zw24_ready=True)
         new = read_new(path, st, "zkas_offset", "zkas_header") or []
     for b in new:
         k = b["kind"]
         st["zkas_kinds"][k] = st["zkas_kinds"].get(k, 0) + 1
+        if int(b["unix_time"]) >= t_now - DAY:
+            window_add(st["zw24"], b, full=False)
         d = dt.datetime.fromtimestamp(int(b["unix_time"]), dt.timezone.utc).strftime("%Y-%m-%d")
         st["zkas_days"].setdefault(d, {})
         st["zkas_days"][d][k] = st["zkas_days"][d].get(k, 0) + 1
@@ -267,6 +338,58 @@ def pool_parent_blocks(api, pid, since, timeout=3, max_pages=20):
     except (OSError, ValueError, KeyError):
         return None
     return out
+
+
+def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=20):
+    """Who mines at the testnet pool right now, read only from its API, without any address: connected miners, the
+    time of the last share (the pool's valid-share counter, followed in the state), and the hashrate of the
+    operator's own test miners (worker names in `own`) apart from everyone else's. None when the API does not answer."""
+    base = api.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/metrics", timeout=timeout) as f:
+            valid = reports.metric(f.read().decode(errors="replace"), "miningcore_valid_shares_total", pid) or 0
+        with urllib.request.urlopen(f"{base}/api/pools/{pid}", timeout=timeout) as f:
+            stats = (json.load(f).get("pool") or {}).get("poolStats") or {}
+        with urllib.request.urlopen(f"{base}/api/pools/{pid}/miners?page=0&pageSize={max_miners}", timeout=timeout) as f:
+            miners = [m.get("miner") for m in json.load(f) if m.get("miner")]
+        own_hr, own_workers, other_hr, others = 0.0, 0, 0.0, 0
+        for addr in miners:
+            with urllib.request.urlopen(f"{base}/api/pools/{pid}/miners/{urllib.parse.quote(addr)}",
+                                        timeout=timeout) as f:
+                workers = ((json.load(f).get("performance") or {}).get("workers") or {})
+            outside = False
+            for name, w in workers.items():
+                hr = float((w or {}).get("hashrate") or 0)
+                if hr <= 0:
+                    continue
+                if name.lstrip(".").lower() in own:
+                    own_hr += hr
+                    own_workers += 1
+                else:
+                    other_hr += hr
+                    outside = True
+            others += outside
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    # the counter only grows while shares come in; it restarts at 0 with the pool
+    if st["pool_valid"] is not None and valid > st["pool_valid"]:
+        st["pool_share_t"] = t_now
+    st["pool_valid"] = valid
+    if st["pool_seen_t"] is None:
+        st["pool_seen_t"] = t_now
+    last = st["pool_share_t"]
+    quiet_since = last if last is not None else st["pool_seen_t"]
+    connected = stats.get("connectedMiners")
+    return {
+        "connected_miners": int(connected) if connected is not None else None,
+        "last_share": last,
+        "idle": (connected == 0) or (t_now - quiet_since >= POOL_IDLE),
+        "quiet_since": quiet_since,
+        "own_hashrate": own_hr,
+        "own_workers": own_workers,
+        "other_miners": others,
+        "other_hashrate": other_hr,
+    }
 
 
 FOUND_CATS = ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared")
@@ -457,11 +580,13 @@ def build(a):
     state_path = os.path.join(a.out, STATE)
     st = load_state(state_path)
     ban_start = max(0, a.activation - 2 * a.finality)
-    count_blocks(os.path.join(a.monitor_dir, "blocks.csv"), st, a, ban_start)
-    count_agreement(os.path.join(a.monitor_dir, "agreement.csv"), st)
-    count_zkas(os.path.join(a.monitor_dir, "zkas_blocks.csv"), st)
-    count_shared(os.path.join(a.monitor_dir, "shared_parents.csv"), st)
     t_now = now()
+    count_blocks(os.path.join(a.monitor_dir, "blocks.csv"), st, a, ban_start, t_now)
+    count_agreement(os.path.join(a.monitor_dir, "agreement.csv"), st)
+    count_zkas(os.path.join(a.monitor_dir, "zkas_blocks.csv"), st, t_now)
+    count_shared(os.path.join(a.monitor_dir, "shared_parents.csv"), st)
+    window_prune(st["w24"], t_now)
+    window_prune(st["zw24"], t_now)
 
     # nodes: the newest row per node, plus the DAA rate of the reference node over the last RATE_WINDOW seconds with
     # blocks (rows at DAA 0, before the first block, do not count)
@@ -491,15 +616,11 @@ def build(a):
     agree_rows = tail_rows(os.path.join(a.monitor_dir, "agreement.csv"), 300_000)
     agree = {r["node"]: r for r in agree_rows}
 
-    # recent blocks and the last 24 h
+    # recent blocks (the tail of blocks.csv, a few hours) and the last 24 h (the rolling window in the state)
     recent = deque(tail_rows(os.path.join(a.monitor_dir, "blocks.csv"), 4_000_000), maxlen=200_000)
-    day_ago = t_now - 86400
-    last24_rows = [b for b in recent if int(b["unix_time"]) >= day_ago]
-    last24 = Counter(b["kind"] for b in last24_rows)
+    last24, tags24, payouts24 = window_sum(st["w24"], t_now)
     hour_rows = [b for b in recent if int(b["unix_time"]) >= t_now - 3600]
     last_hour = Counter(b["kind"] for b in hour_rows)
-    payouts24 = len({b["payout_script"] for b in last24_rows if b.get("payout_script")})
-    tags24 = Counter(tag(b["extra_data"]) or "(none)" for b in last24_rows)
     recent_list = sorted(recent, key=lambda b: (int(b["daa_score"]), b["hash"]), reverse=True)[:RECENT]
 
     started = daa > 0
@@ -562,15 +683,16 @@ def build(a):
             "version": zr.get("server_version", "") if zr["status"] == "ok" else "",
             "seen": int(zr["unix_time"]),
             "blocks_all_time": st["zkas_kinds"],
-            "blocks_last_24h": dict(Counter(b["kind"] for b in zrecent if int(b["unix_time"]) >= day_ago)),
+            "blocks_last_24h": dict(window_sum(st["zw24"], t_now)[0]),
             "blocks_per_day": dict(sorted(st["zkas_days"].items())[-30:]),
         }
     # blocks found, one row per piece of work (Sedra, ZKas and the pool's Kaspa testnet-10 blocks); the window is cut
     # to the oldest block the tail of blocks.csv still holds, so the counters never cover less than they say
     found_since = max(t_now - FOUND_WINDOW, min((int(b["unix_time"]) for b in recent), default=t_now))
-    kas_blocks = None
+    kas_blocks = pool_now = None
     if a.pool_api and a.pool_id:
         kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since)
+        pool_now = pool_activity(a.pool_api, a.pool_id, a.own_worker, st, t_now)
     found = found_blocks(recent, zrecent, kas_blocks, found_since)
     found_status = {
         "since": found_since,
@@ -614,6 +736,7 @@ def build(a):
         "blocks_found": found_status,
         "seeds": a.seed,
         "pool": a.pool,
+        "pool_now": pool_now,
         "zkas": zkas,
         "shared_parents": {"count": st["shared_count"], "first": st["shared_first"],
                            "recent": [{k: r[k] for k in ("unix_time", "parent_prefix", "sedra_hash", "zkas_hash")}
@@ -1071,6 +1194,30 @@ def render(s, a, phase_key, hash_series, ver):
     rate = f"{s['daa_per_second']:.2f}" if s["daa_per_second"] else "-"
     seeds = "".join(f"<li><code>{e(x)}</code></li>" for x in s["seeds"]) or "<li class=muted>public seed addresses follow</li>"
     pool = f"<code>{e(s['pool'])}</code>" if s["pool"] else '<span class="muted">public pool address follows</span>'
+    pn = s["pool_now"]
+    idle = ""
+    if pn and pn["idle"] and phase_key == "merged":
+        since = pn["last_share"] or pn["quiet_since"]
+        when = ("no share since " if pn["last_share"] else "no share seen since ") + utc(since)
+        idle = (f'<div class="alert notice" id="pool-idle"><b>Merged mining is active, but no miner is '
+                f'{"connected to" if pn["connected_miners"] == 0 else "mining at"} the pool right now</b> '
+                f'({e(when)}). Native Sedra blocks go on; merged-mined blocks come back when someone mines at the '
+                f'pool.</div>')
+    pool_miners = ""
+    if pn:
+        parts = []
+        if pn["own_workers"]:
+            parts.append(f"our own test miner, {si(pn['own_hashrate'], 'H/s')}")
+        if pn["other_miners"]:
+            parts.append(f"{pn['other_miners']} other miner{'s' if pn['other_miners'] != 1 else ''}, "
+                         f"{si(pn['other_hashrate'], 'H/s')}")
+        conn = pn["connected_miners"]
+        head = (f"{conn} miner{'s' if conn != 1 else ''} connected" if conn is not None else "Miners")
+        body = "; ".join(parts) if parts else "no hashrate reported"
+        pool_miners = (f'<p class="small" id="pool-miners"><b>At the pool now:</b> {e(head)}: {e(body)}.</p>'
+                       '<p class="muted small">"Our own test miner" is the operator’s miner (worker '
+                       f'{e(", ".join("." + w for w in a.own_worker))}): it keeps the pool busy and is not outside '
+                       'participation (criterion 7).</p>')
     report = f'<a href="{reports.DIR}/">12-hour reports</a>' + (
         f' · <a href="{e(a.report_url)}">report a problem (#13)</a>' if a.report_url else "")
     h24 = s["blocks_last_24h"]
@@ -1136,6 +1283,7 @@ with Kaspa testnet-10 as the parent chain. Native CPU blocks first, then merged-
 </section>
 {stepper(s)}
 {stale}
+{idle}
 {explainer(s, links)}
 <section class="grid4">
 <div class="card"><div class="card-label">Virtual DAA score</div><div class="big">{s['virtual_daa_score']:,}</div><div class="muted small">{rate} DAA/s over the last 30 min</div></div>
@@ -1158,7 +1306,7 @@ with Kaspa testnet-10 as the parent chain. Native CPU blocks first, then merged-
 <a class="join-card" href="{e(links['checksums_url'])}"><b>Checksums</b><span>SHA256SUMS; verify before you run it (guide §3)</span></a>
 </div>
 <div class="join-cols"><div><h3>Seed nodes</h3><p class="muted small">Add with <code>--addpeer</code></p><ul class="plain">{seeds}</ul></div>
-<div><h3>Merged-mining pool</h3><p>{pool}</p><p class="muted small">Kaspa testnet-10 stratum; your Sedra testnet address goes in the login (guide §7).</p></div></div>
+<div><h3>Merged-mining pool</h3><p>{pool}</p><p class="muted small">Kaspa testnet-10 stratum; your Sedra testnet address goes in the login (guide §7).</p>{pool_miners}</div></div>
 </section>
 
 <section id="criteria" class="panel"><h2>SIP-0003 pass criteria</h2>
@@ -1222,10 +1370,13 @@ def main():
     ap.add_argument("--pool-api", default="", help="the testnet pool's local API for the 12-hour reports' share "
                     "counts and found blocks, read only, e.g. http://127.0.0.1:4100")
     ap.add_argument("--pool-id", default="", help="the testnet pool's id in that API, e.g. kas-tn10-sdr-testnet")
+    ap.add_argument("--own-worker", action="append", default=[], help="worker name of the operator's own test miner, "
+                    f"shown as \"our own test miner\" (repeatable; default: {', '.join(OWN_WORKERS)})")
     ap.add_argument("--publish", default="", help="rsync target, e.g. testnetlink@host:/ (a restricted key, see README)")
     for k, v in DEFAULTS.items():
         ap.add_argument("--" + k.replace("_", "-"), dest=k, default="", help=f"link (default {v})")
     a = ap.parse_args()
+    a.own_worker = tuple(w.lstrip(".").lower() for w in a.own_worker) or OWN_WORKERS
     for k in ("software", "about"):
         pairs = {}
         for item in getattr(a, k):
