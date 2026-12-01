@@ -790,7 +790,7 @@ def found_panel(s, v):
         f'<tr class="found-row{" rare" if len(r["coins"]) == 3 else ""}{"" if r["newest"] else " extra"}" '
         f'data-filters="{" ".join(r["filters"])}"><td>{utc_s(r["unix_time"])[11:]}</td>'
         f'<td class="found-what">{tri(r["coins"])}<span class="found-label">{e(r["label"])}</span>'
-        f'{" <span class=\"pill run\">rare</span>" if len(r["coins"]) == 3 else ""}</td>'
+        f'{" <span class=\"pill run\">all three</span>" if len(r["coins"]) == 3 else ""}</td>'
         f'<td>{kas_cell(r)}</td><td>{block(r["sdr"], "DAA")}'
         f'{f"<div class=\"muted small\">{e(r['sdr']['tag'])}</div>" if r["sdr"] and r["sdr"]["tag"] else ""}</td>'
         f'<td>{block(r["zkas"], "DAA")}</td></tr>'
@@ -799,10 +799,13 @@ def found_panel(s, v):
                 " Kaspa testnet-10 blocks come from the testnet pool's API, which this page could not read just now.")
     return f"""<section id="found" class="panel"><h2>Blocks found</h2>
 <p class="found-intro">One piece of mining work, one row. The testnet pool checks each Kaspa testnet-10 share against each
-chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. Most Sedra and
-ZKas blocks come from shares that are <i>not</i> Kaspa blocks: the Kaspa header is the proof, a Kaspa block is not needed.
-All three from one share (KAS + SDR + ZKAS) is rare. Native Sedra blocks (mined directly, without Kaspa) have their own
-rows.</p>
+chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. The Kaspa
+header is the proof; a Kaspa block is not needed. How often a share counts for more than one coin depends on how hard
+each target is: on this testnet Kaspa testnet-10 and Sedra testnet have about the same difficulty, so most merged-mined
+Sedra blocks here are Kaspa blocks too (on mainnet, where Kaspa is far harder, most would not be). Native Sedra blocks
+(mined directly, without Kaspa) have their own rows. <i>Corrected 2026-12-01: an earlier version said that most Sedra
+and ZKas blocks come from shares that are not Kaspa blocks, and that all three at once is rare; that holds for mainnet,
+not for this testnet.</i></p>
 <div class="chips" role="group" aria-label="Filter the blocks">{chips}</div>
 <p class="muted small">Counts since {utc(f["since"])} (up to the last 3 h). Rows are matched by the Kaspa parent: a
 merged-mined block's nonce is the first 8 bytes of its parent's hash. Times in UTC. The ZKas chain is the pool's private
@@ -908,8 +911,12 @@ the proposed merged-mining rules work, or fail, in public before anyone decides 
 Kaspa miner's work can count for a Sedra block too, without extra hashing: the pool puts a small Sedra tag into the
 Kaspa block it is working on, and when the work is good enough for Sedra, that Kaspa header is the proof. ZKas is
 already merge-mined with Kaspa this way, so one share could count for up to three coins: KAS, SDR and ZKas. Each chain
-checks the share against its own target. The share does not have to be a Kaspa block: most merged-mined Sedra and ZKas
-blocks come from shares that are not, and only now and then does one share give KAS, SDR and ZKas at once.</p>
+checks the share against its own target, so the share does not have to be a Kaspa block. How often one share counts for
+more than one coin depends on how hard each target is. On mainnet Kaspa's target is far harder than Sedra's, so most
+merged-mined Sedra blocks would come from shares that are not Kaspa blocks. On this testnet, Kaspa testnet-10 and Sedra
+testnet have about the same difficulty (both about 1 million on 2026-12-01), so most merged-mined Sedra blocks here are
+Kaspa blocks too. <i>Corrected 2026-12-01: an earlier version said that most merged-mined blocks come from shares that
+are not Kaspa blocks; that holds for mainnet, not for this testnet.</i></p>
 <p>Sedra gains the hashrate of every Kaspa miner whose pool chooses to merge-mine it. How much that is depends on how
 many pools take part; at first it is one. Merged mining does not make Sedra "secured by Kaspa" as such: Sedra is as
 strong as the hashrate that actually mines it. Normal (native) Sedra mining keeps working next to it.</p></details>

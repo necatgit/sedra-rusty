@@ -130,6 +130,8 @@ class PanelTest(unittest.TestCase):
         self.assertIn("KAS + SDR + ZKAS", page)
         self.assertIn('class="found-row rare', page)
         self.assertIn("a Kaspa block is not needed", page)
+        self.assertIn("all three</span>", page)
+        self.assertNotIn(">rare<", page)
         for k in ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared"):
             self.assertIn(f'data-filter="{k}"', page)
         with open(os.path.join(self.www, "status.json"), encoding="utf-8") as fh:
