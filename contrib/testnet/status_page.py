@@ -24,7 +24,9 @@ sedra-rusty for upgraded and Go sedrad for `--old` nodes, plus the version the n
 role (`--about`), its state and whether it still has the reference chain;
 blocks native and merged-mined (all time, last 24 h, per day, per coinbase tag); the SIP-0003 pass criteria (1, 2, 3
 and 8 from the monitor's data, 4 to 7 from the operator's `--criteria` file); how to join (guide, faucet, release,
-checksums, seeds, pool); the most recent blocks. Not shown on purpose: payout scripts (only how many distinct ones),
+checksums, seeds, pool); "Blocks found" of the last 3 h, one row per piece of mining work (a Sedra, a ZKas and a
+Kaspa testnet-10 block of the testnet pool from one share are one row, matched by the Kaspa parent; `--pool-api`
+and `--pool-id` add the pool's Kaspa blocks) with filter counters. Not shown on purpose: payout scripts (only how many distinct ones),
 node errors (they can contain addresses) and anything about hosts beyond the seed and pool addresses given.
 
 blocks.csv grows by about 86,400 rows a day, so it and agreement.csv are read incrementally: a small state file in the
@@ -42,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from collections import Counter, deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -50,6 +53,9 @@ import reports  # noqa: E402  (12-hour reports, next to this file)
 STATE = ".status-state.json"
 ASSETS = "status_assets"
 RECENT = 30
+FOUND_TOP = 25  # rows of the blocks-found list under "All"
+FOUND_PER_CAT = 10  # at least this many rows for every other filter
+FOUND_WINDOW = 3 * 3600  # the list and its counters: the last 3 h (cut to what the tail of blocks.csv holds)
 STALE_SECONDS = 300
 RATE_WINDOW = 1800  # seconds of blocks the DAA rate is measured over: recent enough not to carry the start-up burst
 RATE_MIN_SPAN = 600  # a rate needs at least this much of the window, otherwise the ETA stays on the plan
@@ -233,6 +239,97 @@ def count_shared(path, st):
         if st["shared_first"] is None:
             st["shared_first"] = {"unix_time": int(r["unix_time"]), "parent_prefix": r["parent_prefix"],
                                   "sedra_hash": r["sedra_hash"], "zkas_hash": r["zkas_hash"]}
+
+
+def pool_parent_blocks(api, pid, since, timeout=3, max_pages=20):
+    """Kaspa testnet-10 blocks the testnet pool found since `since`: [{"hash", "height", "t", "status"}], from the pool
+    API's block list of the parent pool (read only; no miner addresses are taken). None when the API does not answer."""
+    out = []
+    try:
+        for page in range(max_pages):
+            url = f"{api.rstrip('/')}/api/pools/{pid}/blocks?page={page}&pageSize=100"
+            with urllib.request.urlopen(url, timeout=timeout) as f:
+                items = json.load(f)
+            if not items:
+                break
+            older = False
+            for b in items:
+                if b.get("poolId", pid) != pid or not b.get("hash"):  # the parent's list also holds the aux blocks
+                    continue
+                t = int(dt.datetime.fromisoformat(b["created"].replace("Z", "+00:00")).timestamp())
+                if t < since:
+                    older = True
+                    continue
+                out.append({"hash": b["hash"].lower(), "height": int(b.get("blockHeight") or 0), "t": t,
+                            "status": str(b.get("status") or "")})
+            if older:
+                break
+    except (OSError, ValueError, KeyError):
+        return None
+    return out
+
+
+FOUND_CATS = ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared")
+
+
+def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_cat=FOUND_PER_CAT):
+    """Blocks found since `since`, one row per piece of work. A merged-mined block's nonce is the first 8 bytes of its
+    Kaspa parent's hash (the monitor's `nonce` column holds them as hex), and a Kaspa block found by the pool has that
+    parent hash itself: so a Sedra block, a ZKas block and a pool Kaspa block with the same 16 hex digits come from one
+    share. Native blocks are their own rows. Returns the counts per filter and the rows to show: the newest `top`, plus
+    the newest `per_cat` of every filter, so each filter has rows. Hashes, scores and times only."""
+    groups = {}
+
+    def group(key, t):
+        g = groups.setdefault(key, {"t": t, "parent": None, "kas": None, "sdr": None, "zkas": None})
+        g["t"] = min(g["t"], t)
+        return g
+
+    for coin, rows in (("sdr", sedra_rows), ("zkas", zkas_rows)):
+        for b in rows:
+            t = int(b["unix_time"])
+            if t < since:
+                continue
+            merged = b["kind"] == "merged" and b.get("nonce")
+            g = group(("p", b["nonce"]) if merged else (coin, b["hash"]), t)
+            if merged:
+                g["parent"] = b["nonce"]
+            if g[coin] is None or (merged and g[coin]["kind"] != "merged"):
+                g[coin] = {"hash": b["hash"], "daa": int(b["daa_score"]), "kind": b["kind"],
+                           "tag": tag(b.get("extra_data", "")), "red": b.get("red") == "1"}
+    for k in kas_blocks or []:
+        if k["t"] < since:
+            continue
+        g = group(("p", k["hash"][:16]), k["t"])
+        g["parent"] = k["hash"][:16]
+        g["kas"] = {"hash": k["hash"], "height": k["height"], "status": k["status"]}
+    rows = []
+    counts = Counter()
+    for g in groups.values():
+        coins = [c for c in ("kas", "sdr", "zkas") if g[c]]
+        native = len(coins) == 1 and g[coins[0]].get("kind") == "native"
+        cats = ["all"]
+        if g["sdr"]:
+            cats.append("sdr-native" if g["sdr"]["kind"] == "native" else "sdr-merged")
+        if g["zkas"]:
+            cats.append("zkas")
+        if g["kas"]:
+            cats.append("kas")
+        if len(coins) >= 2:
+            cats.append("shared")
+        counts.update(cats)
+        names = [c.upper() for c in coins]
+        label = f"{names[0]} native" if native else " + ".join(names) + (" merged" if len(coins) == 1 and coins[0] != "kas" else "")
+        rows.append(g | {"coins": coins, "cats": cats, "label": label, "rare": len(coins) == 3})
+    rows.sort(key=lambda g: (g["t"], (g["sdr"] or g["zkas"] or {}).get("daa", 0), g["parent"] or ""), reverse=True)
+    show, shown = [], Counter()
+    for i, g in enumerate(rows):
+        cats = g["cats"][1:]
+        if i < top or any(shown[c] < per_cat for c in cats):
+            g["top"] = i < top
+            show.append(g)
+            shown.update(cats)
+    return {"counts": {c: counts.get(c, 0) for c in FOUND_CATS}, "rows": show}
 
 
 def count_agreement(path, st):
@@ -454,9 +551,9 @@ def build(a):
     # ZKas (monitor --zkas): absent unless the monitor follows a ZKas node
     zkas = None
     zkas_nodes = tail_rows(os.path.join(a.monitor_dir, "zkas.csv"), 200_000)
+    zrecent = tail_rows(os.path.join(a.monitor_dir, "zkas_blocks.csv"), 2_000_000)
     if zkas_nodes:
         zr = zkas_nodes[-1]
-        zrecent = tail_rows(os.path.join(a.monitor_dir, "zkas_blocks.csv"), 2_000_000)
         zkas = {
             "node": zr["node"],
             "reachable": zr["status"] == "ok",
@@ -468,6 +565,21 @@ def build(a):
             "blocks_last_24h": dict(Counter(b["kind"] for b in zrecent if int(b["unix_time"]) >= day_ago)),
             "blocks_per_day": dict(sorted(st["zkas_days"].items())[-30:]),
         }
+    # blocks found, one row per piece of work (Sedra, ZKas and the pool's Kaspa testnet-10 blocks); the window is cut
+    # to the oldest block the tail of blocks.csv still holds, so the counters never cover less than they say
+    found_since = max(t_now - FOUND_WINDOW, min((int(b["unix_time"]) for b in recent), default=t_now))
+    kas_blocks = None
+    if a.pool_api and a.pool_id:
+        kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since)
+    found = found_blocks(recent, zrecent, kas_blocks, found_since)
+    found_status = {
+        "since": found_since,
+        "kas_known": kas_blocks is not None,
+        "counts": found["counts"],
+        "rows": [{"unix_time": g["t"], "parent_prefix": g["parent"], "coins": g["coins"], "label": g["label"],
+                  "filters": g["cats"], "newest": g["top"],
+                  "kas": g["kas"], "sdr": g["sdr"], "zkas": g["zkas"]} for g in found["rows"]],
+    }
     shared_recent = tail_rows(os.path.join(a.monitor_dir, "shared_parents.csv"), 100_000)[-8:]
     status = {
         "network": "sedra-testnet-10",
@@ -499,6 +611,7 @@ def build(a):
         "nodes": nodes,
         "recent_blocks": [{k: b[k] for k in ("hash", "daa_score", "unix_time", "kind", "is_chain_block", "red")}
                           | {"tag": tag(b["extra_data"])} for b in recent_list],
+        "blocks_found": found_status,
         "seeds": a.seed,
         "pool": a.pool,
         "zkas": zkas,
@@ -635,6 +748,70 @@ def coin_tree(v, zkas):
             f'<figcaption>{caption}</figcaption></figure>')
 
 
+FOUND_CHIPS = (("all", "All"), ("sdr-merged", "SDR merged"), ("sdr-native", "SDR native"), ("zkas", "ZKas"),
+               ("kas", "KAS"), ("shared", "Shared (2+ coins)"))
+
+
+def found_panel(s, v):
+    """Blocks found, one row per piece of work, like puddlepool.com's "Blocks Found": a Kaspa testnet-10 share can give
+    a KAS block, a merged-mined SDR block and a ZKas block, each checked against its own chain's target. Each row has a
+    small triangle (Kaspa on top, Sedra and ZKas below, as in the hero) with the coins found lit. The filter chips are
+    counters without JavaScript; status.js makes them filter the rows."""
+    e = html.escape
+    f = s["blocks_found"]
+    c = f["counts"]
+    chips = "".join(f'<span class="chip" data-filter="{k}"><b>{e(n)}</b> <span class="chip-n">{c.get(k, 0):,}</span></span>'
+                    for k, n in FOUND_CHIPS if k != "kas" or f["kas_known"] or c.get("kas"))
+
+    def tri(coins):
+        return ('<span class="tri" aria-hidden="true">' + "".join(
+            f'<img class="{k}{" on" if k in coins else ""}" src="{ASSETS}/{n}.svg{v}" alt="">'
+            for k, n in (("kas", "kaspa"), ("sdr", "sedra"), ("zkas", "zkas"))) + "</span>")
+
+    def block(b, what):
+        if not b:
+            return '<span class="muted">-</span>'
+        red = ' <span class="pill bad">red</span>' if b.get("red") else ""
+        kind = "" if b["kind"] == "merged" else ' <span class="muted small">native</span>'
+        return (f'<span class="num">{what} {b["daa"]:,}</span>{kind}{red}'
+                f'<div class="muted small mono">{e(b["hash"][:16])}…</div>')
+
+    def kas_cell(r):
+        k = r["kas"]
+        if k:
+            st = f' <span class="pill {"ok" if k["status"] == "confirmed" else "bad" if k["status"] == "orphaned" else "wait"}">{e(k["status"])}</span>' if k["status"] else ""
+            return (f'<b class="coin-kas">KAS block</b>{st}<div class="muted small mono">{e(k["hash"][:16])}…'
+                    f'{f" · DAA {k['height']:,}" if k["height"] else ""}</div>')
+        if r["parent_prefix"]:
+            return f'<span class="muted small">share, not a Kaspa block</span><div class="muted small mono">{e(r["parent_prefix"])}…</div>'
+        return '<span class="muted">-</span>'
+
+    rows = "".join(
+        f'<tr class="found-row{" rare" if len(r["coins"]) == 3 else ""}{"" if r["newest"] else " extra"}" '
+        f'data-filters="{" ".join(r["filters"])}"><td>{utc_s(r["unix_time"])[11:]}</td>'
+        f'<td class="found-what">{tri(r["coins"])}<span class="found-label">{e(r["label"])}</span>'
+        f'{" <span class=\"pill run\">rare</span>" if len(r["coins"]) == 3 else ""}</td>'
+        f'<td>{kas_cell(r)}</td><td>{block(r["sdr"], "DAA")}'
+        f'{f"<div class=\"muted small\">{e(r['sdr']['tag'])}</div>" if r["sdr"] and r["sdr"]["tag"] else ""}</td>'
+        f'<td>{block(r["zkas"], "DAA")}</td></tr>'
+        for r in f["rows"]) or '<tr><td colspan="5" class="muted">No blocks in this window yet.</td></tr>'
+    kas_note = ("" if f["kas_known"] else
+                " Kaspa testnet-10 blocks come from the testnet pool's API, which this page could not read just now.")
+    return f"""<section id="found" class="panel"><h2>Blocks found</h2>
+<p class="found-intro">One piece of mining work, one row. The testnet pool checks each Kaspa testnet-10 share against each
+chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. Most Sedra and
+ZKas blocks come from shares that are <i>not</i> Kaspa blocks: the Kaspa header is the proof, a Kaspa block is not needed.
+All three from one share (KAS + SDR + ZKAS) is rare. Native Sedra blocks (mined directly, without Kaspa) have their own
+rows.</p>
+<div class="chips" role="group" aria-label="Filter the blocks">{chips}</div>
+<p class="muted small">Counts since {utc(f["since"])} (up to the last 3 h). Rows are matched by the Kaspa parent: a
+merged-mined block's nonce is the first 8 bytes of its parent's hash. Times in UTC. The ZKas chain is the pool's private
+test chain.{kas_note}</p>
+<div class="scroll"><table class="found"><thead><tr><th>found</th><th>work gave</th><th>Kaspa testnet-10</th><th>Sedra testnet</th><th>ZKas (test)</th></tr></thead>
+<tbody>{rows}</tbody></table></div>
+</section>"""
+
+
 def eta_text(info):
     """A phase step's time line: reached, or the estimate with its basis."""
     if info["reached"]:
@@ -730,7 +907,9 @@ the proposed merged-mining rules work, or fail, in public before anyone decides 
 <p>Sedra and Kaspa use the same kind of mining work. Today a miner has to choose one of the two. With merged mining, a
 Kaspa miner's work can count for a Sedra block too, without extra hashing: the pool puts a small Sedra tag into the
 Kaspa block it is working on, and when the work is good enough for Sedra, that Kaspa header is the proof. ZKas is
-already merge-mined with Kaspa this way, so one share could count for up to three coins: KAS, SDR and ZKas.</p>
+already merge-mined with Kaspa this way, so one share could count for up to three coins: KAS, SDR and ZKas. Each chain
+checks the share against its own target. The share does not have to be a Kaspa block: most merged-mined Sedra and ZKas
+blocks come from shares that are not, and only now and then does one share give KAS, SDR and ZKas at once.</p>
 <p>Sedra gains the hashrate of every Kaspa miner whose pool chooses to merge-mine it. How much that is depends on how
 many pools take part; at first it is one. Merged mining does not make Sedra "secured by Kaspa" as such: Sedra is as
 strong as the hashrate that actually mines it. Normal (native) Sedra mining keeps working next to it.</p></details>
@@ -864,11 +1043,6 @@ def render(s, a, phase_key, hash_series, ver):
         f"<td>{chain_cell(n)}</td>"
         f"<td class=num>{f'{n['first_miss_daa']:,}' if n['first_miss_daa'] is not None else '<span class=muted>none</span>'}</td></tr>"
         for n in s["nodes"]) or '<tr><td colspan="9" class="muted">No node data yet.</td></tr>'
-    rows_blocks = "".join(
-        f"<tr><td>{utc_s(b['unix_time'])[11:]}</td><td class=num>{int(b['daa_score']):,}</td><td class=mono>{e(b['hash'][:16])}…</td>"
-        f"<td><span class=\"kind {e(b['kind'])}\">{'merged-mined' if b['kind'] == 'merged' else e(b['kind'])}</span></td>"
-        f"<td>{e(b['tag'] or '-')}</td><td>{'<span class=\"pill bad\">red</span>' if b['red'] == '1' else ''}</td></tr>"
-        for b in s["recent_blocks"]) or '<tr><td colspan="6" class="muted">No blocks yet.</td></tr>'
     tags = sorted(s["share_per_tag"].items(), key=lambda kv: -kv[1])[:12]
     total = max(1, sum(s["blocks_all_time"].values()))
     rows_tags = "".join(
@@ -939,7 +1113,7 @@ is the first 8 bytes of its parent's hash.</p>
 <div class="top-inner">
 <a class="brand" href="{e(links['home_url'])}" title="Back to puddlepool.com"><span class="halo"><img src="{ASSETS}/logo.svg{v}" alt=""></span>
 <span class="brand-text"><span class="brand-name">puddlepool.com</span><span class="brand-badge">Sedra testnet status</span></span></a>
-<nav class="top-nav"><a href="#about">What is this?</a><a href="{reports.DIR}/">Reports</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#nodes">Nodes</a>
+<nav class="top-nav"><a href="#about">What is this?</a><a href="{reports.DIR}/">Reports</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#found">Found</a><a href="#nodes">Nodes</a>
 <a href="{e(links['home_url'])}">← puddlepool.com</a>
 <button type="button" class="theme-btn" id="theme-btn" hidden aria-label="Switch light or dark theme">◐</button></nav>
 </div></header>
@@ -1002,6 +1176,8 @@ The final verdict is the dated public report, not this page.</p>
 {zkas_html}
 </section>
 
+{found_panel(s, v)}
+
 <section id="nodes" class="panel"><h2>Nodes</h2>
 <p class="muted small">Upgraded nodes run the new Rust node (sedra-rusty, release with merged mining); the old node runs the
 unchanged Go sedrad as a control. "Reports" is the version the node itself returns over RPC (the Rust node reports its
@@ -1011,10 +1187,6 @@ is expected to say no from then on.</p>
 <div class="scroll"><table><thead><tr><th>node</th><th>software</th><th>role</th><th>reachable</th><th>synced</th><th class=num>DAA</th><th class=num>peers</th><th>has the chain</th><th class=num>first miss (DAA)</th></tr></thead><tbody>{rows_nodes}</tbody></table></div>
 </section>
 
-<section class="panel"><h2>Recent blocks</h2>
-<p class="muted small">native = its own proof of work meets the Sedra target; merged-mined = accepted through a Kaspa testnet-10 parent (SIP-0001). Times in UTC.</p>
-<div class="scroll"><table><thead><tr><th>recorded</th><th class=num>DAA</th><th>hash</th><th>kind</th><th>coinbase tag</th><th></th></tr></thead><tbody>{rows_blocks}</tbody></table></div>
-</section>
 </main>
 <footer class="foot"><p><b>TEST NETWORK.</b> Testnet coins have no value and are never exchanged. This page is not an explorer and says nothing about a mainnet date.</p>
 <p><a href="{e(links['home_url'])}">puddlepool.com</a> · <a href="{GITHUB}/sedra-project/tree/main/testnet">testnet docs</a> · <a href="{GITHUB}/sedra-rusty">sedra-rusty</a> · operated by Nec</p></footer>

@@ -351,6 +351,31 @@ svg.chart .line { fill: none; stroke: var(--cyan); stroke-width: 2; vector-effec
 }
 .foot b { color: var(--gold); }
 
+/* blocks found: one row per piece of work; a small triangle (Kaspa on top, Sedra and ZKas below) lights the coins found */
+.found-intro { max-width: 62rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.6rem 0; }
+.chip {
+  display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.3rem 0.75rem; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); font-size: 0.85rem; color: var(--text);
+}
+.chip-n { font-family: var(--f-mono); font-size: 0.78rem; color: var(--dim); }
+.chip[role="button"] { cursor: pointer; }
+.chip[role="button"]:hover, .chip:focus-visible { border-color: var(--border-strong); }
+.chip.active { border-color: var(--cyan); box-shadow: var(--glow); }
+.chip.active .chip-n { color: var(--cyan); }
+.found-what { display: flex; align-items: center; gap: 0.6rem; }
+.found-label { font-weight: 600; }
+.tri { position: relative; display: inline-block; width: 34px; height: 30px; flex: none; }
+.tri img { position: absolute; width: 15px; height: 15px; opacity: 0.25; filter: grayscale(1); }
+.tri img.on { opacity: 1; filter: none; }
+.tri .kas { left: 9.5px; top: 0; }
+.tri .sdr { left: 0; top: 15px; }
+.tri .zkas { left: 19px; top: 15px; }
+.coin-kas { color: var(--cyan); }
+tr.rare td { background: rgba(251, 191, 36, 0.07); }
+tr.rare .found-label { color: var(--gold); }
+.js-filter tr.found-row.hide { display: none; }
+
 @media (max-width: 980px) {
   .grid4, .join-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stepper ol { grid-template-columns: 1fr; gap: 0.4rem; }
