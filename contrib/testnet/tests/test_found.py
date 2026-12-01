@@ -157,6 +157,11 @@ class PanelTest(unittest.TestCase):
         self.assertIn("a Kaspa block is not needed", page)
         self.assertIn("all three</span>", page)
         self.assertNotIn(">rare<", page)
+        # measured numbers, not a general claim (corrected twice on 2026-12-01)
+        pr = f["pairs"]
+        self.assertIn(f"{pr['sdr_merged_with_kas']:,} of {pr['sdr_merged']:,}", page)
+        self.assertIn("merged-mined Sedra blocks were Kaspa blocks too", page)
+        self.assertNotIn("about the same difficulty", page)
         for k in ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared"):
             self.assertIn(f'data-filter="{k}"', page)
         with open(os.path.join(self.www, "status.json"), encoding="utf-8") as fh:
@@ -176,6 +181,7 @@ class PanelTest(unittest.TestCase):
         self.assertFalse(f["kas_known"])
         self.assertNotIn('data-filter="kas"', page)  # no KAS counter that could only say 0
         self.assertIn("could not read just now", page)
+        self.assertNotIn('id="found-overlap"', page)  # no Kaspa blocks known: no share to measure
         self.assertEqual(f["counts"]["sdr-merged"], 0)  # before the activation: native Sedra and ZKas only
         self.assertGreater(f["counts"]["sdr-native"], 0)
         self.assertGreater(f["counts"]["zkas"], 0)

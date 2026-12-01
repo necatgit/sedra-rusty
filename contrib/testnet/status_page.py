@@ -955,15 +955,30 @@ def found_panel(s, v):
         n = f["kas_waiting"]
         kas_note += (f" {n:,} newer Kaspa block{'s' if n != 1 else ''} of the pool appear{'' if n != 1 else 's'} with the "
                      "next update, once the monitor has read the Sedra and ZKas chains that far.")
+    pr = f.get("pairs") or {}
+
+    def pct(a, b):
+        return f"{a:,} of {b:,} ({100 * a / b:.0f}%)"
+
+    bits = []
+    if f["kas_known"] and pr.get("sdr_merged"):
+        bits.append(f"{pct(pr.get('sdr_merged_with_kas', 0), pr['sdr_merged'])} merged-mined Sedra blocks were Kaspa blocks too")
+    if f["kas_known"] and pr.get("kas"):
+        bits.append(f"{pct(pr.get('kas_with_sdr', 0), pr['kas'])} Kaspa blocks also gave a Sedra block, "
+                    f"{pct(pr.get('kas_with_zkas', 0), pr['kas'])} a ZKas block")
+    overlap = (f'<p class="small" id="found-overlap"><b>Measured, since {utc(f["since"])}:</b> {e("; ".join(bits))}.</p>'
+               if bits else "")
     return f"""<section id="found" class="panel"><h2>Blocks found</h2>
 <p class="found-intro">One piece of mining work, one row. The testnet pool checks each Kaspa testnet-10 share against each
 chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. The Kaspa
-header is the proof; a Kaspa block is not needed. How often a share counts for more than one coin depends on how hard
-each target is: on this testnet Kaspa testnet-10 and Sedra testnet have about the same difficulty, so most merged-mined
-Sedra blocks here are Kaspa blocks too (on mainnet, where Kaspa is far harder, most would not be). Native Sedra blocks
-(mined directly, without Kaspa) have their own rows. <i>Corrected 2026-12-01: an earlier version said that most Sedra
-and ZKas blocks come from shares that are not Kaspa blocks, and that all three at once is rare; that holds for mainnet,
-not for this testnet.</i></p>
+header is the proof; a Kaspa block is not needed. How often a share counts for more than one coin depends on the pool's
+share difficulty and on each network's difficulty, so the mix changes with the miners and over time; the line below
+gives the measured numbers. Native Sedra blocks (mined directly, without Kaspa) have their own rows. <i>Corrected
+2026-12-01: an earlier version said that most Sedra and ZKas blocks come from shares that are not Kaspa blocks, and
+that all three at once is rare. Corrected again 2026-12-01 (16:40 UTC): the first correction said that most
+merged-mined Sedra blocks here are Kaspa blocks too, which did not hold with the operator's test miner; this page now
+shows the measured share instead of a general claim.</i></p>
+{overlap}
 <div class="chips" role="group" aria-label="Filter the blocks">{chips}</div>
 <p class="muted small">Counts since {utc(f["since"])} (up to the last 3 h). Rows are matched by the Kaspa parent: a
 merged-mined block's nonce is the first 8 bytes of its parent's hash. Times are the blocks' own timestamps, in UTC. The ZKas chain is the pool's private
@@ -1070,11 +1085,15 @@ Kaspa miner's work can count for a Sedra block too, without extra hashing: the p
 Kaspa block it is working on, and when the work is good enough for Sedra, that Kaspa header is the proof. ZKas is
 already merge-mined with Kaspa this way, so one share could count for up to three coins: KAS, SDR and ZKas. Each chain
 checks the share against its own target, so the share does not have to be a Kaspa block. How often one share counts for
-more than one coin depends on how hard each target is. On mainnet Kaspa's target is far harder than Sedra's, so most
-merged-mined Sedra blocks would come from shares that are not Kaspa blocks. On this testnet, Kaspa testnet-10 and Sedra
-testnet have about the same difficulty (both about 1 million on 2026-12-01), so most merged-mined Sedra blocks here are
-Kaspa blocks too. <i>Corrected 2026-12-01: an earlier version said that most merged-mined blocks come from shares that
-are not Kaspa blocks; that holds for mainnet, not for this testnet.</i></p>
+more than one coin depends on how hard each target is: which target a share meets depends on the pool's share
+difficulty and on each network's difficulty, so the mix changes with the miners and over time. On mainnet Kaspa's
+target is far harder than Sedra's, so most merged-mined Sedra blocks would come from shares that are not Kaspa blocks.
+On this testnet, from 14:36 to 16:29 UTC on 2026-12-01, with the operator's own test miner the only miner at the pool,
+526 of 2,540 merged-mined Sedra blocks (21%) were Kaspa blocks too; of 684 Kaspa blocks, 526 (77%) also gave a Sedra
+block and 324 (47%) a ZKas block. The status page shows the current numbers. <i>Corrected 2026-12-01: an earlier version
+said that most merged-mined blocks come from shares that are not Kaspa blocks. Corrected again 2026-12-01 (16:40 UTC):
+the first correction said that most merged-mined Sedra blocks on this testnet are Kaspa blocks too. That was seen with
+the activation-check miner (until 09:49 UTC) and did not hold with the operator's test miner, as measured above.</i></p>
 <p>Sedra gains the hashrate of every Kaspa miner whose pool chooses to merge-mine it. How much that is depends on how
 many pools take part; at first it is one. Merged mining does not make Sedra "secured by Kaspa" as such: Sedra is as
 strong as the hashrate that actually mines it. Normal (native) Sedra mining keeps working next to it.</p></details>
