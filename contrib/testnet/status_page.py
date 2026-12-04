@@ -601,6 +601,23 @@ def criteria_status(s, st, a, manual):
     return rows
 
 
+def reading_order(last_pos, latest):
+    """The nodes in the order of the monitor's newest reading (it writes them in its --node order, the reference
+    first); nodes the monitor no longer reads (no row in the last 5 minutes) after them. The order of first appearance
+    in a tail read is not that: the tail starts at any row of a reading, so the first node seen changes as the file
+    grows (seen 2026-12-04: the header showed old-go's frozen DAA score and 0 DAA/s)."""
+    newest = max((int(r["unix_time"]) for r in latest.values()), default=0)
+    return sorted(last_pos, key=lambda n: (int(latest[n]["unix_time"]) < newest - STALE_SECONDS, last_pos[n]))
+
+
+def reference_node(order, a):
+    """The node the header's DAA score and rate come from: --reference if given, else the first node of the newest
+    reading that is not an old node. Never an --old node: it stops at the first merged-mined block."""
+    if getattr(a, "reference", "") and a.reference in order and a.reference not in a.old:
+        return a.reference
+    return next((n for n in order if n not in a.old), order[0] if order else None)
+
+
 def build(a):
     os.makedirs(a.out, exist_ok=True)
     state_path = os.path.join(a.out, STATE)
@@ -617,12 +634,12 @@ def build(a):
     # nodes: the newest row per node, plus the DAA rate of the reference node over the last RATE_WINDOW seconds with
     # blocks (rows at DAA 0, before the first block, do not count)
     node_rows = tail_rows(os.path.join(a.monitor_dir, "nodes.csv"))
-    latest, order = {}, []
-    for r in node_rows:
-        if r["node"] not in latest:
-            order.append(r["node"])
+    latest, last_pos = {}, {}
+    for i, r in enumerate(node_rows):
         latest[r["node"]] = r
-    ref = order[0] if order else None
+        last_pos[r["node"]] = i
+    order = reading_order(last_pos, latest)
+    ref = reference_node(order, a)
     ref_ok = [r for r in node_rows if r["node"] == ref and r["status"] == "ok"]
     daa = int(ref_ok[-1]["virtual_daa_score"]) if ref_ok else 0
     rate = None
@@ -1411,6 +1428,8 @@ def main():
     ap.add_argument("--activation", type=int, default=345_600, help="merged-mining activation DAA (release 0.2.0-testnet.1: 345600)")
     ap.add_argument("--finality", type=int, default=86_400, help="finality depth (testnet: 86400)")
     ap.add_argument("--old", action="append", default=[], help="name of a node without merged mining (repeatable)")
+    ap.add_argument("--reference", default="", help="node whose DAA score and rate the header shows (default: the "
+                    "first node of the monitor's newest reading that is not --old; never an --old node)")
     ap.add_argument("--seed", action="append", default=[], help="public seed address to list (repeatable)")
     ap.add_argument("--pool", default="", help="public stratum address of the testnet pool")
     ap.add_argument("--report-url", default="", help="link to the reports (for example issue #13)")

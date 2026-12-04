@@ -40,6 +40,30 @@ class StatusPageTest(unittest.TestCase):
     def crit(self, status):
         return {c["n"]: c["status"] for c in status["criteria"]}
 
+    def test_header_uses_the_reference_not_the_first_row(self):
+        # 2026-12-04: the tail of nodes.csv began with an old-go row, and the header showed old-go's frozen DAA
+        # score with 0 DAA/s although seed1 and seed2 went on
+        fixtures.make(self.mon, "merged", step=50)
+        path = os.path.join(self.mon, "nodes.csv")
+        with open(path) as f:
+            lines = f.readlines()
+        with open(path, "w") as f:
+            f.writelines(lines[:1] + lines[3:])  # the first rows now: old-go, then seed1, seed2, old-go ...
+        last = {}
+        for line in lines[1:]:
+            c = line.split(",")
+            last[c[1]] = int(c[4])
+        self.assertLess(last["old-go"], last["seed1"])
+        for extra in ((), ("--reference", "old-go")):  # an old node is never the reference
+            s, page = run_page(self.mon, self.www, *extra)
+            self.assertEqual(s["virtual_daa_score"], last["seed1"])
+            self.assertAlmostEqual(s["daa_per_second"], 1.0, delta=0.05)
+            self.assertEqual([n["node"] for n in s["nodes"]], ["seed1", "seed2", "old-go"])
+            self.assertEqual(s["nodes"][0]["role"], "reference")
+            self.assertIn(f"{last['seed1']:,}", page)
+        s, _ = run_page(self.mon, self.www, "--reference", "seed2")
+        self.assertEqual(s["nodes"][1]["role"], "reference")
+
     def test_native_phase(self):
         fixtures.make(self.mon, "native", step=50)
         s, page = run_page(self.mon, self.www)
