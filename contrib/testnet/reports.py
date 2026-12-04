@@ -97,14 +97,19 @@ def event(p, t, text):
         p["events"].append([int(t), text])
 
 
-def update(a, status, criteria, read_new, out, pool_sample=None, ver=""):
+def update(a, status, criteria, read_new, out, pool_sample=None, ver="", ignored=None):
     """Called once per page build. Adds the monitor's new rows to the open periods, samples the pool, and writes
-    every period that has ended. Returns the newest report's summary for the main page (or None)."""
+    every period that has ended. Returns the newest report's summary for the main page (or None). `ignored`
+    ({(node, hash): daa_score}, status_page.load_ignored) skips agreement rows the operator found to be monitor
+    artifacts, and drops a stored first miss that is one of them (reports already written stay as they are)."""
+    ignored = ignored or {}
     os.makedirs(os.path.join(out, DIR), exist_ok=True)
     path = os.path.join(out, STATE)
     st = load(path)
     ban, act = status["ban_start"], status["activation"]
     old = set(a.old)
+    for n in [n for n, m in st["first_miss"].items() if m["daa"] in {d for (x, _), d in ignored.items() if x == n}]:
+        del st["first_miss"][n]
 
     def rows(fname):
         okey, hkey = "o:" + fname, "h:" + fname
@@ -193,7 +198,7 @@ def update(a, status, criteria, read_new, out, pool_sample=None, ver=""):
 
     for r in rows("agreement.csv") or []:
         t, n = int(r["unix_time"]), r["node"]
-        if t < cs:
+        if t < cs or (n, r["hash"]) in ignored:
             continue
         p = agg(st, pe(t))
         x = p["agree"].setdefault(n, {"checks": 0, "misses": 0})

@@ -481,14 +481,43 @@ def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_ca
             "pairs": dict(pairs)}
 
 
-def count_agreement(path, st):
-    new = read_new(path, st, "agree_offset", "agree_header")
+def count_agreement(path, st, ignored=None):
+    """First miss per node from agreement.csv. `ignored` ({(node, hash): daa_score}, from load_ignored) skips rows the
+    operator found to be monitor artifacts; a stored first miss that is one of them is recounted from the start."""
+    ignored = ignored or {}
+    stale = any(ignored.get((n, m.get("hash"))) == m["daa_score"] or
+                ("hash" not in m and m["daa_score"] in {d for (x, _), d in ignored.items() if x == n})
+                for n, m in st["first_miss"].items())
+    new = None if stale else read_new(path, st, "agree_offset", "agree_header")
     if new is None:
         st.update(agree_offset=0, agree_header=None, first_miss={})
         new = read_new(path, st, "agree_offset", "agree_header") or []
     for r in new:
+        if (r["node"], r["hash"]) in ignored:
+            continue
         if (r["present"] == "0" or r["is_chain_block"] == "0") and r["node"] not in st["first_miss"]:
-            st["first_miss"][r["node"]] = {"daa_score": int(r["daa_score"]), "unix_time": int(r["unix_time"])}
+            st["first_miss"][r["node"]] = {"daa_score": int(r["daa_score"]), "unix_time": int(r["unix_time"]),
+                                           "hash": r["hash"]}
+
+
+def load_ignored(path):
+    """Agreement rows the operator found to be monitor artifacts, from the --criteria file:
+    {"ignore_agreement": [{"node": "seed2", "hash": "...", "daa_score": 605064, "note": "why"}]}. Only that exact
+    (node, hash) row is skipped; agreement.csv itself stays as written. Returns {(node, hash): daa_score}."""
+    if not path:
+        return {}
+    try:
+        with open(path) as f:
+            items = json.load(f).get("ignore_agreement", [])
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for i in items if isinstance(items, list) else []:
+        try:
+            out[(str(i["node"]), str(i["hash"]))] = int(i["daa_score"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def load_criteria(path):
@@ -625,7 +654,8 @@ def build(a):
     ban_start = max(0, a.activation - 2 * a.finality)
     t_now = now()
     count_blocks(os.path.join(a.monitor_dir, "blocks.csv"), st, a, ban_start, t_now)
-    count_agreement(os.path.join(a.monitor_dir, "agreement.csv"), st)
+    ignored = load_ignored(a.criteria)
+    count_agreement(os.path.join(a.monitor_dir, "agreement.csv"), st, ignored)
     count_zkas(os.path.join(a.monitor_dir, "zkas_blocks.csv"), st, t_now)
     count_shared(os.path.join(a.monitor_dir, "shared_parents.csv"), st)
     window_prune(st["w24"], t_now)
@@ -657,7 +687,7 @@ def build(a):
                    if int(r["unix_time"]) >= t_now - 86400 and r.get("hashes_per_second")]
 
     agree_rows = tail_rows(os.path.join(a.monitor_dir, "agreement.csv"), 300_000)
-    agree = {r["node"]: r for r in agree_rows}
+    agree = {r["node"]: r for r in agree_rows if (r["node"], r["hash"]) not in ignored}
 
     # recent blocks (the tail of blocks.csv, a few hours) and the last 24 h (the rolling window in the state)
     recent = deque(tail_rows(os.path.join(a.monitor_dir, "blocks.csv"), 4_000_000), maxlen=200_000)
@@ -795,7 +825,7 @@ def build(a):
     latest = None
     try:  # a report problem must never stop the status page
         sample = reports.sample_pool(a.pool_api, reports.pool_ids_of(a), t_now) if a.pool_api else None
-        latest = reports.update(a, status, status["criteria"], read_new, a.out, sample, ver)
+        latest = reports.update(a, status, status["criteria"], read_new, a.out, sample, ver, ignored)
     except Exception as exc:  # noqa: BLE001
         print(f"reports: {exc!r}", file=sys.stderr)
     status["latest_report"] = ({"id": latest["id"], "url": f"{reports.DIR}/{latest['id']}.html",

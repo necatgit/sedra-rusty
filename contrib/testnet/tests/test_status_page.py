@@ -307,6 +307,36 @@ class StatusPageTest(unittest.TestCase):
         c = self.crit(s)
         self.assertEqual((c[1], c[2], c[8]), ("failed", "failed", "failed"))
 
+    def test_operator_ignored_miss_is_recounted_away(self):
+        # 2026-12-04: a monitor artifact (a block reorged off the reference chain, then checked on seed2) failed
+        # criteria 1, 2, 8 for good. The operator lists that exact row; the stored first miss is recounted away, and
+        # the 12-hour reports' stored first miss goes too. A real miss on another block still fails.
+        sys.path.insert(0, os.path.join(HERE, ".."))
+        import reports  # noqa: E402
+        fixtures.make(self.mon, "merged", step=40)
+        bad, daa = "ab" * 32, fixtures.ACTIVATION + 1000
+        with open(os.path.join(self.mon, "agreement.csv"), "a") as f:
+            f.write(f"{info_time()},{bad},{daa},seed2,1,0\n")
+        s, _ = run_page(self.mon, self.www)
+        self.assertEqual(self.crit(s)[8], "failed")
+        with open(os.path.join(self.www, reports.STATE)) as f:
+            self.assertIn("seed2", json.load(f)["first_miss"])
+        crit = os.path.join(self.tmp.name, "criteria.json")
+        with open(crit, "w") as f:
+            json.dump({"ignore_agreement": [{"node": "seed2", "hash": bad, "daa_score": daa, "note": "artifact"}]}, f)
+        s, _ = run_page(self.mon, self.www, "--criteria", crit)
+        c = self.crit(s)
+        self.assertNotIn("failed", (c[1], c[2], c[8]))
+        seed2 = next(n for n in s["nodes"] if n["node"] == "seed2")
+        self.assertIsNone(seed2["first_miss_daa"])
+        self.assertTrue(seed2["has_reference_chain"])
+        with open(os.path.join(self.www, reports.STATE)) as f:
+            self.assertNotIn("seed2", json.load(f)["first_miss"])
+        with open(os.path.join(self.mon, "agreement.csv"), "a") as f:
+            f.write(f"{info_time()},{'cd' * 32},{daa + 10},seed2,0,0\n")
+        s, _ = run_page(self.mon, self.www, "--criteria", crit)
+        self.assertEqual(self.crit(s)[8], "failed")
+
     def test_sdm1_after_ban_start_fails_criterion_1(self):
         fixtures.make(self.mon, "ban", step=100)
         with open(os.path.join(self.mon, "blocks.csv"), "a") as f:

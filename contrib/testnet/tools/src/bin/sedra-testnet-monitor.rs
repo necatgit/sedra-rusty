@@ -6,7 +6,8 @@
 //! - `blocks.csv`: every block accepted by the reference node's selected chain, classified **native** (its own
 //!   kHeavyHash meets its target) or **merged** (accepted although it does not, so through a merged-mining proof),
 //!   with the coinbase's payout script and extra data (criterion 2; blocks per pool, SIP-0001 §8);
-//! - `agreement.csv`: once per poll, the newest reference chain block at least `--depth` DAA deep, and whether every
+//! - `agreement.csv`: once per poll, the newest reference chain block at least `--depth` DAA deep that the reference
+//!   node still has on its selected chain (re-checked, so a block a reorg removed is never used), and whether every
 //!   other node has it and has it on its selected chain (criteria 1 and 8; an old node after activation shows
 //!   `present=0`);
 //! - `network.csv`: once per poll, the reference node's difficulty and network hashrate estimate (status page).
@@ -437,9 +438,43 @@ async fn poll_zkas(node: &mut Node, out: &Path) -> Option<RpcHash> {
     }
 }
 
-/// Asks every other node about the newest recorded chain block that is at least `depth` DAA deep.
-async fn check_agreement(o: &mut Opts, recent: &VecDeque<(u64, RpcHash)>, ref_daa: u64) {
-    let Some(&(daa, hash)) = recent.iter().rev().find(|(d, _)| *d + o.depth <= ref_daa) else { return };
+/// The newest recorded chain block at least `depth` DAA deep that the reference node still has on its selected chain.
+/// A block a reorg took off the reference chain is dropped from `recent` (found 2026-12-04: a one-block reorg at the
+/// tip left a block in `recent`, and the agreement check then reported seed2 as off the chain for a block neither
+/// seed had on it). `on_ref_chain` answers None when the reference cannot be asked: then nothing is picked.
+async fn reference_chain_block<F, Fut>(
+    recent: &mut VecDeque<(u64, RpcHash)>,
+    depth: u64,
+    ref_daa: u64,
+    mut on_ref_chain: F,
+) -> Option<(u64, RpcHash)>
+where
+    F: FnMut(RpcHash) -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
+    loop {
+        let i = recent.iter().rposition(|(d, _)| *d + depth <= ref_daa)?;
+        let (daa, hash) = recent[i];
+        match on_ref_chain(hash).await? {
+            true => return Some((daa, hash)),
+            false => {
+                println!("ALERT {} reference chain block {hash} (DAA {daa}) left the reference chain; not used", now());
+                recent.remove(i);
+            }
+        }
+    }
+}
+
+/// Asks every other node about the newest recorded chain block that is at least `depth` DAA deep and still on the
+/// reference node's selected chain.
+async fn check_agreement(o: &mut Opts, recent: &mut VecDeque<(u64, RpcHash)>, ref_daa: u64) {
+    let Ok(rc) = o.nodes[0].client().await.map(|c| c.clone()) else { return };
+    let picked = reference_chain_block(recent, o.depth, ref_daa, |hash| {
+        let rc = rc.clone();
+        async move { rc.get_block(hash, false).await.ok().map(|b| b.verbose_data.as_ref().map_or(false, |v| v.is_chain_block)) }
+    })
+    .await;
+    let Some((daa, hash)) = picked else { return };
     let out = o.out.clone();
     let t = now();
     for node in o.nodes.iter_mut().skip(1) {
@@ -520,7 +555,7 @@ async fn main() {
                     println!("ALERT {} following the reference chain failed: {}", now(), clean(&e));
                 }
             }
-            check_agreement(&mut o, &recent, ref_daa).await;
+            check_agreement(&mut o, &mut recent, ref_daa).await;
         }
         if let Some(z) = o.zkas.as_mut() {
             if let Some(zsink) = poll_zkas(z, &out).await {
@@ -570,6 +605,26 @@ mod tests {
         }
         assert_eq!(p.add(ZKAS, 0, h(3)), None);
         assert_eq!(p.add(ZKAS, 1, h(3)), Some(h(2)));
+    }
+
+    // 2026-12-04 08:59 UTC: block 3ed11a03 (DAA 605,064) had left the reference chain in a one-block reorg but
+    // stayed in `recent`; the agreement check asked seed2 about it and recorded a false "not on its chain".
+    #[tokio::test]
+    async fn reorged_block_is_not_used_for_agreement() {
+        let mut recent: VecDeque<(u64, RpcHash)> = [(100, h(1)), (150, h(2)), (160, h(3)), (300, h(4))].into();
+        let off_chain = h(3);
+        let picked = reference_chain_block(&mut recent, 100, 270, |x| async move { Some(x != off_chain) }).await;
+        assert_eq!(picked, Some((150, h(2))));
+        assert!(!recent.iter().any(|(_, x)| *x == off_chain), "the reorged block is dropped");
+        assert_eq!(recent.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn nothing_picked_when_the_reference_cannot_answer() {
+        let mut recent: VecDeque<(u64, RpcHash)> = [(100, h(1)), (150, h(2))].into();
+        assert_eq!(reference_chain_block(&mut recent, 100, 300, |_| async { None }).await, None);
+        assert_eq!(recent.len(), 2, "nothing dropped on an unanswered check");
+        assert_eq!(reference_chain_block(&mut recent, 100, 120, |_| async { Some(true) }).await, None, "none deep enough");
     }
 
     #[test]

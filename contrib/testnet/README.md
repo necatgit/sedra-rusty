@@ -53,3 +53,7 @@ home: monitor -> CSVs -> status_page.py (every minute) --rsync over SSH--> VPS: 
 - Operator criteria: `--criteria /etc/sedra-testnet/criteria.json` records criteria 4-7 (and may override 1-3 and 8,
   for example with the ban test's result) with a note and an `https://` evidence link; format in
   `status_assets/criteria.example.json` (an example, not real results).
+  The same file may list agreement rows the operator found to be monitor artifacts:
+  `"ignore_agreement": [{"node": "seed2", "hash": "...", "daa_score": 605064, "note": "why"}]`. Only that exact
+  (node, block) row is skipped by the page and the 12-hour reports (reports already written stay as they are);
+  `agreement.csv` stays as written. Use it only with evidence that both nodes agreed (record it in the pass report).
