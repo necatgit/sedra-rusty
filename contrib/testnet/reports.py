@@ -247,6 +247,7 @@ def update(a, status, criteria, read_new, out, pool_sample=None, ver="", ignored
         rep = report(st, p, end, a, status, criteria, old)
         write(out, rep, ver)
         st["done"].append(period_id(end))
+    apply_corrections(out, load_corrections(getattr(a, "criteria", "")), ver)
     write_index(out, ver)
     save(path, st)
     return latest(out)
@@ -480,6 +481,42 @@ def pool_ids_of(a):
     return {pid: "KAS (testnet-10)", f"{pid}-sedra": "SDR (testnet)", f"{pid}-zkas": "ZKas (private test chain)"}
 
 
+def load_corrections(path):
+    """Dated corrections of reports already written, from the --criteria file: {"report_corrections": [{"report":
+    "2026-12-04-12", "date": "2026-12-04", "text": "..."}]}. A report is never rewritten; a correction is added on top
+    of it, visibly dated. Returns {report_id: {"date": ..., "text": ...}}."""
+    if not path:
+        return {}
+    try:
+        with open(path) as f:
+            items = json.load(f).get("report_corrections", [])
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for c in items if isinstance(items, list) else []:
+        if not isinstance(c, dict):
+            continue
+        rid, date, text = str(c.get("report", "")), str(c.get("date", "")), str(c.get("text", ""))
+        if re.fullmatch(r"\d{4}-\d\d-\d\d-\d\d", rid) and re.fullmatch(r"\d{4}-\d\d-\d\d", date) and text:
+            out[rid] = {"date": date, "text": text[:1000]}
+    return out
+
+
+def apply_corrections(out, corrections, ver=""):
+    """Adds each correction to its report (JSON and page); everything else in the report stays as written."""
+    d = os.path.join(out, DIR)
+    for rid, c in corrections.items():
+        path = os.path.join(d, rid + ".json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                rep = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if rep.get("correction") != c:
+            rep["correction"] = c
+            write(out, rep, ver)
+
+
 def write(out, rep, ver=""):
     d = os.path.join(out, DIR)
     write_file(os.path.join(d, rep["id"] + ".json"), json.dumps(rep, indent=1))
@@ -537,7 +574,8 @@ def mins(s):
 def headline(rep):
     """Three short lines for the main page."""
     b = rep["blocks"]
-    lines = [f"Phase at the end: {rep['phase_at_end']}."]
+    lines = [f"Corrected {rep['correction']['date']}: {rep['correction']['text']}"] if rep.get("correction") else []
+    lines += [f"Phase at the end: {rep['phase_at_end']}."]
     lines += [e[1][0].upper() + e[1][1:] + "." for e in rep["events"][:3]]
     lines.append(f"{num(b.get('native', 0) + b.get('merged', 0))} blocks ({num(b.get('native', 0))} native, "
                  f"{num(b.get('merged', 0))} merged-mined); " + nodes_line(rep) + ".")
@@ -555,6 +593,14 @@ def nodes_line(rep):
     if bad:
         return f"upgraded node(s) {', '.join(bad)} disagreed about the chain"
     return "all upgraded nodes on one chain"
+
+
+def correction_box(rep):
+    c = rep.get("correction")
+    if not c:
+        return ""
+    return (f'<div class="alert notice" id="correction"><b>Corrected {html.escape(c["date"])}:</b> '
+            f'{html.escape(c["text"])} The rest of this report is unchanged, as written at the time.</div>')
 
 
 def plain_list(items):
@@ -648,7 +694,7 @@ def page(rep, ver=""):
 <main class="report">
 <h1>12-hour report</h1>
 <p class="lead">{e(utc(per['start']))} to {e(utc(per['end']))} · phase at the end: <b>{e(rep['phase_at_end'])}</b></p>
-<section class="panel"><h2>What happened</h2><ul>{plain_list(events)}</ul></section>
+{correction_box(rep)}<section class="panel"><h2>What happened</h2><ul>{plain_list(events)}</ul></section>
 <section class="panel"><h2>The chain</h2><ul>{plain_list(chain)}</ul></section>
 <section class="panel"><h2>Nodes</h2><ul>{plain_list(node_items) or '<li>No node data.</li>'}</ul></section>
 <section class="panel"><h2>Pool</h2><ul>{plain_list(pool_items)}</ul></section>
@@ -679,7 +725,8 @@ def write_index(out, ver=""):
         problems = [str(c["n"]) for c in rep["criteria"] if c["state"] == "problem seen"]
         items.append(f'<li><a href="{html.escape(i)}.html">{html.escape(utc(p["start"]))} to {html.escape(utc(p["end"]))}</a>'
                      f' · {html.escape(rep["phase_at_end"])}'
-                     f'{" · <b>problem seen: criteria " + ", ".join(problems) + "</b>" if problems else ""}</li>')
+                     f'{" · <b>problem seen: criteria " + ", ".join(problems) + "</b>" if problems else ""}'
+                     f'{" · corrected " + html.escape(rep["correction"]["date"]) if rep.get("correction") else ""}</li>')
     body = "".join(items) or "<li>The first report is written at the next 00:00 or 12:00 UTC.</li>"
     write_file(os.path.join(d, "index.html"), f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

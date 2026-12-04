@@ -181,6 +181,31 @@ class ReportTest(unittest.TestCase):
                 self.assertIn("issue #13", text)
                 self.assertIn("not a pass", text)
 
+    def test_dated_correction_on_a_written_report(self):
+        # 2026-12-04: report 2026-12-04-12 said "problem seen" because of a monitor artifact. A correction from the
+        # --criteria file is added on top, dated; the report's own content stays as written.
+        fixtures.make(self.mon, "merged", step=20)
+        run_page(self.mon, self.www)
+        reps = self.reports()
+        rid = min(reps)
+        crit = os.path.join(self.tmp.name, "criteria.json")
+        with open(crit, "w") as f:
+            json.dump({"report_corrections": [{"report": rid, "date": "2026-12-04", "text": "A <tool> fault."},
+                                              {"report": "../etc", "date": "2026-12-04", "text": "ignored"}]}, f)
+        s, _ = run_page(self.mon, self.www, "--criteria", crit)
+        after = self.reports()
+        self.assertEqual(after[rid]["correction"], {"date": "2026-12-04", "text": "A <tool> fault."})
+        self.assertEqual({k: v for k, v in after[rid].items() if k != "correction"}, reps[rid])
+        self.assertTrue(all("correction" not in r for i, r in after.items() if i != rid))
+        d = os.path.join(self.www, "reports")
+        with open(os.path.join(d, rid + ".html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("<b>Corrected 2026-12-04:</b> A &lt;tool&gt; fault.", page)
+        with open(os.path.join(d, "index.html"), encoding="utf-8") as f:
+            self.assertIn("corrected 2026-12-04", f.read())
+        if s["latest_report"]["id"] == rid:
+            self.assertTrue(s["latest_report"]["summary"][0].startswith("Corrected 2026-12-04"))
+
     def test_activation_and_old_node_in_the_reports(self):
         info = fixtures.make(self.mon, "merged", step=20)
         run_page(self.mon, self.www)

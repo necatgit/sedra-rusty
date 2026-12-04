@@ -57,3 +57,6 @@ home: monitor -> CSVs -> status_page.py (every minute) --rsync over SSH--> VPS: 
   `"ignore_agreement": [{"node": "seed2", "hash": "...", "daa_score": 605064, "note": "why"}]`. Only that exact
   (node, block) row is skipped by the page and the 12-hour reports (reports already written stay as they are);
   `agreement.csv` stays as written. Use it only with evidence that both nodes agreed (record it in the pass report).
+  A 12-hour report already written is never rewritten; `"report_corrections": [{"report": "2026-12-04-12", "date":
+  "2026-12-04", "text": "..."}]` adds a dated correction on top of it (report page, its JSON, the report list and the
+  main page's latest-report card).
