@@ -9,7 +9,7 @@ Group=sedratn
 EnvironmentFile=/data/testnet/pool/secrets/pool.env
 # No -p since 2026-12-15: the Go wallet daemon ignores it (server.Start gets no password), and a password on the
 # command line is readable in the process list. The password is still needed by send/create commands, not by the daemon.
-ExecStart=/data/testnet/bin/kaspawallet start-daemon --testnet -f /data/testnet/pool/wallets/kas-keys.json -s 192.168.0.28:16210 -l 127.0.0.1:8082
+ExecStart=/data/testnet/bin/kaspawallet start-daemon --testnet -f /data/testnet/pool/wallets/kas-keys.json -s KASPA_TN10_HOST:16210 -l 127.0.0.1:8082
 Restart=always
 RestartSec=30
 Nice=10

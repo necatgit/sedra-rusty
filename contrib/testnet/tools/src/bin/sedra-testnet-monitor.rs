@@ -29,7 +29,7 @@
 //! stdout for the operator.
 //!
 //! Usage: sedra-testnet-monitor --out DIR --node seed1=grpc://127.0.0.1:22210 [--node old-go=sedractl://127.0.0.1:22230]...
-//!        [--zkas zkas=grpc://192.168.0.28:16820] [--interval 60] [--depth 100] [--from CHAIN_BLOCK_HASH] [--once]
+//!        [--zkas zkas=grpc://ZKAS_HOST:16820] [--interval 60] [--depth 100] [--from CHAIN_BLOCK_HASH] [--once]
 
 use kaspa_consensus_core::header::Header;
 use kaspa_grpc_client::GrpcClient;
