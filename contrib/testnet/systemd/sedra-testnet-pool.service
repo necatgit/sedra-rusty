@@ -11,7 +11,8 @@ ExecStart=/usr/bin/dotnet /data/testnet/pool/build/Miningcore.dll -c /data/testn
 Restart=always
 RestartSec=30
 Nice=10
-MemoryMax=2G
+# 4G since 2026-12-15 (was 2G: out-of-memory in the block classifier after a parent-node resync, 2026-12-14)
+MemoryMax=4G
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

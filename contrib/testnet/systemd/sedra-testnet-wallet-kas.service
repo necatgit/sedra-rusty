@@ -11,7 +11,8 @@ ExecStart=/data/testnet/bin/kaspawallet start-daemon --testnet -f /data/testnet/
 Restart=always
 RestartSec=30
 Nice=10
-MemoryMax=512M
+# 2G since 2026-12-15 (was 512M: too small once the pool wallet held ~300,000 coinbase outputs, 2026-12-14)
+MemoryMax=2G
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
