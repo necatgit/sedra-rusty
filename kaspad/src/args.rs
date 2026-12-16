@@ -396,7 +396,8 @@ pub fn parse_args() -> Args {
         Ok(args) => args,
         Err(err) => {
             println!("{err}");
-            std::process::exit(1);
+            // SEDRA: clap also returns --version and --help as an `Err`; those exit 0, real errors 1 as upstream
+            std::process::exit(if err.use_stderr() { 1 } else { 0 });
         }
     }
 }
