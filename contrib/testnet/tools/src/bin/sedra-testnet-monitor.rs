@@ -10,7 +10,14 @@
 //!   node still has on its selected chain (re-checked, so a block a reorg removed is never used), and whether every
 //!   other node has it and has it on its selected chain (criteria 1 and 8; an old node after activation shows
 //!   `present=0`);
-//! - `network.csv`: once per poll, the reference node's difficulty and network hashrate estimate (status page).
+//! - `network.csv`: once per poll, the reference node's difficulty and network hashrate estimate (status page);
+//! - `peers.csv`: per gRPC node and poll, inbound and outbound peers, and how many of them are outside this project
+//!   (not a private or loopback address, not `--own-peer`, not what `--own-host` resolves to). Outside peers are written
+//!   only as keyed hashes (`peer_salt` in `--out`, made once, never published) and their user agents: never an IP;
+//! - `recent_blocks.json`: rewritten each poll, details of the newest Sedra blocks for the status page's block view:
+//!   direct parents, coinbase outputs and, for a merged block, the `SDM1` commitment its Kaspa parent's coinbase must
+//!   carry (SIP-0001 §4.2, computed from the block's own header). The node's getBlock carries no merged-mining proof,
+//!   so the full parent hash is not known here; anyone can check the commitment in the Kaspa block's coinbase.
 //!
 //! With `--zkas NAME=grpc://HOST:PORT` (decision D11, proposed criterion 9: the testnet pool also merges a private
 //! ZKas test chain under the same Kaspa parents) it follows that ZKas node's selected chain the same way:
@@ -31,13 +38,15 @@
 //! Usage: sedra-testnet-monitor --out DIR --node seed1=grpc://127.0.0.1:22210 [--node old-go=sedractl://127.0.0.1:22230]...
 //!        [--zkas zkas=grpc://ZKAS_HOST:16820] [--interval 60] [--depth 100] [--from CHAIN_BLOCK_HASH] [--once]
 
-use kaspa_consensus_core::header::Header;
+use kaspa_consensus_core::{auxpow::AuxPow, config::genesis::TESTNET_GENESIS, header::Header};
+use kaspa_hashes::{Hash, HasherBase};
 use kaspa_grpc_client::GrpcClient;
-use kaspa_rpc_core::{api::rpc::RpcApi, RpcBlock, RpcHash};
+use kaspa_rpc_core::{api::rpc::RpcApi, RpcBlock, RpcHash, RpcPeerInfo};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
+    net::{IpAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -101,12 +110,15 @@ struct Opts {
     depth: u64,
     from: Option<RpcHash>,
     once: bool,
+    own_peers: Vec<IpAddr>,
+    own_hosts: Vec<String>,
+    genesis: Hash,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: sedra-testnet-monitor --out DIR --node NAME=grpc://HOST:PORT [--node ...] [--zkas NAME=grpc://HOST:PORT] \
-         [--interval SECS] [--depth DAA] [--from HASH] [--once]"
+         [--interval SECS] [--depth DAA] [--from HASH] [--once] [--own-peer IP]... [--own-host HOST]... [--genesis HASH]"
     );
     std::process::exit(2)
 }
@@ -114,6 +126,7 @@ fn usage() -> ! {
 fn parse() -> Opts {
     let (mut out, mut nodes, mut interval, mut depth, mut from, mut once) = (None, Vec::new(), 60, 100, None, false);
     let mut zkas = None;
+    let (mut own_peers, mut own_hosts, mut genesis) = (Vec::new(), Vec::new(), TESTNET_GENESIS.hash);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
@@ -133,13 +146,27 @@ fn parse() -> Opts {
             "--depth" => depth = val().parse().unwrap_or_else(|_| usage()),
             "--from" => from = Some(RpcHash::from_str(&val()).unwrap_or_else(|_| usage())),
             "--once" => once = true,
+            "--own-peer" => own_peers.push(val().parse().unwrap_or_else(|_| usage())),
+            "--own-host" => own_hosts.push(val()),
+            "--genesis" => genesis = Hash::from_str(&val()).unwrap_or_else(|_| usage()),
             _ => usage(),
         }
     }
     if nodes.is_empty() {
         usage()
     }
-    Opts { out: out.unwrap_or_else(|| usage()), nodes, zkas, interval: Duration::from_secs(interval), depth, from, once }
+    Opts {
+        out: out.unwrap_or_else(|| usage()),
+        nodes,
+        zkas,
+        interval: Duration::from_secs(interval),
+        depth,
+        from,
+        once,
+        own_peers,
+        own_hosts,
+        genesis,
+    }
 }
 
 fn now() -> u64 {
@@ -213,6 +240,7 @@ const NODES_HEADER: &str =
 
 async fn poll_nodes(o: &mut Opts) -> Vec<Option<(u64, RpcHash)>> {
     let mut result = Vec::new();
+    let (own_peers, own_hosts, out) = (o.own_peers.clone(), o.own_hosts.clone(), o.out.clone());
     for node in o.nodes.iter_mut() {
         let t = now();
         if let Some(server) = node.ctl().map(str::to_string) {
@@ -254,7 +282,12 @@ async fn poll_nodes(o: &mut Opts) -> Vec<Option<(u64, RpcHash)>> {
             let c = node.client().await?;
             let dag = c.get_block_dag_info().await.map_err(|e| e.to_string())?;
             let info = c.get_info().await.map_err(|e| e.to_string())?;
-            let peers = c.get_connected_peer_info().await.map(|p| p.peer_info.len().to_string()).unwrap_or_default();
+            let peer_info = c.get_connected_peer_info().await.ok().map(|p| p.peer_info);
+            let peers = peer_info.as_ref().map(|p| p.len().to_string()).unwrap_or_default();
+            if let Some(p) = &peer_info {
+                let own = own_addresses(&own_peers, &own_hosts);
+                append(&out, "peers.csv", PEERS_HEADER, &peers_line(t, &node.name, p, &own, &salt(&out)));
+            }
             let line = format!(
                 "{t},{},ok,{},{},{},{},{},{},{},{},",
                 node.name,
@@ -299,6 +332,134 @@ async fn poll_network(o: &mut Opts, ref_daa: u64) {
     };
     let line = format!("{t},{ref_daa},{},{hps}", dag.difficulty);
     append(&out, "network.csv", "unix_time,virtual_daa_score,difficulty,hashes_per_second", &line);
+}
+
+const PEERS_HEADER: &str = "unix_time,node,inbound,outbound,outside_inbound,outside_outbound,outside_keys,outside_agents";
+
+/// Addresses of this project's own hosts: `--own-peer` plus what each `--own-host` resolves to now (a home address
+/// can change). Private and loopback addresses are always own.
+fn own_addresses(peers: &[IpAddr], hosts: &[String]) -> Vec<IpAddr> {
+    let mut own = peers.to_vec();
+    for h in hosts {
+        if let Ok(a) = (h.as_str(), 0).to_socket_addrs() {
+            own.extend(a.map(|s| canonical(s.ip())));
+        }
+    }
+    own
+}
+
+/// An IPv4 address mapped into IPv6 is compared as IPv4.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+fn is_outside(ip: IpAddr, own: &[IpAddr]) -> bool {
+    let ip = canonical(ip);
+    let private = match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    !private && !own.contains(&ip)
+}
+
+/// The secret that keys the outside peers' hashes, made once from /dev/urandom and kept in `--out` (mode 0600).
+fn salt(dir: &Path) -> Vec<u8> {
+    let path = dir.join("peer_salt");
+    if let Ok(s) = fs::read(&path) {
+        if s.len() >= 16 {
+            return s;
+        }
+    }
+    let mut s = vec![0u8; 32];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        f.read_exact(&mut s).ok();
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+        f.write_all(&s).ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).ok();
+        }
+    }
+    s
+}
+
+/// A peer's key: a keyed hash of its IP (never the IP), stable while `peer_salt` stays.
+fn peer_key(ip: IpAddr, salt: &[u8]) -> String {
+    let mut h = kaspa_hashes::BlockHash::new();
+    h.update(salt).update(canonical(ip).to_string().as_bytes());
+    h.finalize().to_string()[..12].to_string()
+}
+
+fn peers_line(t: u64, node: &str, peers: &[RpcPeerInfo], own: &[IpAddr], salt: &[u8]) -> String {
+    let (mut inb, mut outb, mut oin, mut oout, mut keys, mut agents) = (0, 0, 0, 0, Vec::new(), Vec::new());
+    for p in peers {
+        let ip: IpAddr = *p.address.ip;
+        if p.is_outbound {
+            outb += 1
+        } else {
+            inb += 1
+        }
+        if is_outside(ip, own) {
+            if p.is_outbound {
+                oout += 1
+            } else {
+                oin += 1
+            }
+            keys.push(peer_key(ip, salt));
+            agents.push(clean(&p.user_agent).replace(';', "?"));
+        }
+    }
+    format!("{t},{node},{inb},{outb},{oin},{oout},{},{}", keys.join(";"), agents.join(";"))
+}
+
+/// Details of the newest Sedra blocks for the status page (`recent_blocks.json`), newest last.
+#[derive(Default)]
+struct Details {
+    blocks: VecDeque<serde_json::Value>,
+}
+
+impl Details {
+    const KEEP: usize = 3_000;
+
+    fn add(&mut self, b: &RpcBlock, kind: &str, genesis: Hash) {
+        let header = Header::from(&b.header);
+        let commitment = (kind == "merged").then(|| {
+            let tagged = AuxPow::tagged_commitment(AuxPow::commitment(genesis, AuxPow::nonce_free_header_hash(&header)));
+            String::from_utf8_lossy(&tagged).to_string()
+        });
+        let outputs: Vec<serde_json::Value> = b
+            .transactions
+            .first()
+            .map(|tx| {
+                tx.outputs
+                    .iter()
+                    .map(|o| serde_json::json!({"script": hex(o.script_public_key.script()), "value": o.value}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.blocks.push_back(serde_json::json!({
+            "hash": b.header.hash.to_string(),
+            "parents": b.header.direct_parents().iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+            "bits": b.header.bits,
+            "coinbase_outputs": outputs,
+            "commitment": commitment,
+        }));
+        while self.blocks.len() > Self::KEEP {
+            self.blocks.pop_front();
+        }
+    }
+
+    fn write(&self, dir: &Path) {
+        let tmp = dir.join(".recent_blocks.json.tmp");
+        if fs::write(&tmp, serde_json::Value::Array(self.blocks.iter().cloned().collect()).to_string()).is_ok() {
+            fs::rename(&tmp, dir.join("recent_blocks.json")).ok();
+        }
+    }
 }
 
 const SEDRA: usize = 0;
@@ -347,6 +508,7 @@ async fn follow_chain(
     st: &mut State,
     parents: &mut Parents,
     sink: RpcHash,
+    mut details: Option<(&mut Details, Hash)>,
 ) -> Result<Vec<RpcBlock>, String> {
     let name = node.name.clone();
     let c = node.client().await?;
@@ -375,6 +537,9 @@ async fn follow_chain(
             let (script, extra) = b.transactions.first().map(|tx| coinbase_parts(&tx.payload)).unwrap_or_default();
             let is_chain = b.verbose_data.as_ref().map_or(false, |v| v.is_chain_block);
             let k = kind(&b);
+            if let Some((d, genesis)) = details.as_mut() {
+                d.add(&b, k, *genesis);
+            }
             let nonce = b.header.nonce;
             append(
                 out,
@@ -529,6 +694,8 @@ async fn main() {
     let mut zst = State { cursor: zkas_cursor, seen: HashSet::new(), seen_order: VecDeque::new() };
     let mut parents = Parents::default();
     let mut recent: VecDeque<(u64, RpcHash)> = VecDeque::new();
+    let mut details = Details::default();
+    let genesis = o.genesis;
     println!("monitoring {} nodes, reference {} ({}), output {}", o.nodes.len(), o.nodes[0].name, o.nodes[0].url, o.out.display());
     if let Some(z) = &o.zkas {
         println!("following ZKas node {} ({}) for shared Kaspa parents", z.name, z.url);
@@ -538,7 +705,9 @@ async fn main() {
         let out = o.out.clone();
         if let Some(Some((ref_daa, sink))) = polled.first().copied() {
             poll_network(&mut o, ref_daa).await;
-            match follow_chain(&mut o.nodes[0], &out, "blocks.csv", SEDRA, &mut st, &mut parents, sink).await {
+            let r = follow_chain(&mut o.nodes[0], &out, "blocks.csv", SEDRA, &mut st, &mut parents, sink, Some((&mut details, genesis))).await;
+            details.write(&out);
+            match r {
                 Ok(chain) => {
                     for b in chain {
                         recent.push_back((b.header.daa_score, b.header.hash));
@@ -559,7 +728,7 @@ async fn main() {
         }
         if let Some(z) = o.zkas.as_mut() {
             if let Some(zsink) = poll_zkas(z, &out).await {
-                match follow_chain(z, &out, "zkas_blocks.csv", ZKAS, &mut zst, &mut parents, zsink).await {
+                match follow_chain(z, &out, "zkas_blocks.csv", ZKAS, &mut zst, &mut parents, zsink, None).await {
                     Ok(_) => {
                         if let Some(c) = zst.cursor {
                             fs::write(&zkas_cursor_file, c.to_string()).ok();
@@ -585,6 +754,37 @@ mod tests {
 
     fn h(b: u8) -> RpcHash {
         RpcHash::from_bytes([b; 32])
+    }
+
+    #[test]
+    fn outside_peers_are_counted_without_their_address() {
+        use kaspa_utils::networking::{IpAddress, NetAddress};
+        let peer = |ip: &str, outbound: bool| RpcPeerInfo {
+            id: Default::default(),
+            address: NetAddress::new(IpAddress::from_str(ip).unwrap(), 22211),
+            last_ping_duration: 0,
+            is_outbound: outbound,
+            time_offset: 0,
+            user_agent: "/kaspad:1.0.1/kaspad:1.0.1/".into(),
+            advertised_protocol_version: 7,
+            time_connected: 0,
+            is_ibd_peer: false,
+        };
+        let own: Vec<IpAddr> = vec!["198.51.100.7".parse().unwrap()];
+        let peers = [
+            peer("127.0.0.1", false),
+            peer("10.0.0.5", false),
+            peer("198.51.100.7", true), // own (e.g. the other seed)
+            peer("::ffff:198.51.100.7", false), // own, as IPv4 mapped into IPv6
+            peer("203.0.113.9", false),       // outside
+        ];
+        let line = peers_line(5, "seed1", &peers, &own, b"salt-salt-salt-salt");
+        let f: Vec<&str> = line.split(',').collect();
+        assert_eq!(&f[..6], &["5", "seed1", "4", "1", "1", "0"]);
+        assert_eq!(f[6].len(), 12);
+        assert_eq!(f[7], "/kaspad:1.0.1/kaspad:1.0.1/");
+        assert!(!line.contains("203.0.113"));
+        assert_ne!(peer_key("203.0.113.9".parse().unwrap(), b"a-different-salt"), f[6]);
     }
 
     #[test]

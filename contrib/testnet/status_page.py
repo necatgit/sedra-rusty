@@ -63,7 +63,12 @@ FOUND_WINDOW = 3 * 3600  # the list and its counters: the last 3 h (cut to what 
 DAY = 86400
 WINDOW_BOOTSTRAP_BYTES = 64_000_000  # once, for a state file from before the 24 h windows: about a day of blocks.csv
 POOL_IDLE = 600  # no share at the testnet pool for this long: "no miner is mining at the pool right now"
-OWN_WORKERS = ("operator", "actcheck")  # worker names of the operator's own test miners (--own-worker replaces them)
+OWN_WORKERS = ("operator", "actcheck", "testminer", "noaux", "diag")  # worker names of the operator's own test miners
+# (with or without a "b" suffix; --own-worker replaces them, --own adds addresses and scripts)
+KAS_EXPLORER = "https://explorer-tn10.kaspa.org/blocks/"  # Kaspa testnet-10 block explorer (public, not ours)
+BLOCKS_PAGE = "blocks.html"  # the block view: details of the Sedra blocks the "Blocks found" list shows
+PERF_MAX_AGE = 2 * 3600  # a miner's newest hourly performance bucket older than this is not "now"
+KEEP_KEYS = 5000  # most distinct payout scripts, pool miners or peers the state keeps (digests only)
 STALE_SECONDS = 300
 RATE_WINDOW = 1800  # seconds of blocks the DAA rate is measured over: recent enough not to carry the start-up burst
 RATE_MIN_SPAN = 600  # a rate needs at least this much of the window, otherwise the ETA stays on the plan
@@ -163,7 +168,47 @@ def fresh_state():
             "zkas_offset": 0, "zkas_header": None, "zkas_kinds": {}, "zkas_days": {},
             "shared_offset": 0, "shared_header": None, "shared_count": 0, "shared_first": None,
             "w24": {}, "zw24": {}, "w24_ready": False, "zw24_ready": False,
-            "pool_valid": None, "pool_share_t": None, "pool_seen_t": None}
+            "pool_valid": None, "pool_share_t": None, "pool_seen_t": None,
+            "scripts": {}, "scripts_ready": False, "pool_out": {}, "pool_track_t": None,
+            "peers_offset": 0, "peers_header": None, "peer_keys": {}, "peers_first_t": None}
+
+
+def digest(text):
+    """A short digest of an address, script or peer key: the state keeps these, never the value itself."""
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def seen_add(table, key, t):
+    """First and last time of `key` in `table` ({key: [first, last, count]}), at most KEEP_KEYS keys."""
+    e = table.get(key)
+    if e:
+        e[0], e[1], e[2] = min(e[0], t), max(e[1], t), e[2] + 1
+    elif len(table) < KEEP_KEYS:
+        table[key] = [t, t, 1]
+
+
+def scripts_bootstrap(path, st):
+    """Once, for a state file from before the payout counters: every payout script of blocks.csv up to the stored
+    offset, as digests with their first and last time. The rows after the offset come through read_new as usual."""
+    if st.get("scripts_ready"):
+        return
+    st["scripts_ready"] = True
+    end = st.get("offset") or 0
+    if not end or not os.path.exists(path):
+        return
+    with open(path, "rb") as f:
+        cols = f.readline().decode().strip().split(",")
+        if "payout_script" not in cols:
+            return
+        i, it = cols.index("payout_script"), cols.index("unix_time")
+        pos = f.tell()
+        for line in f:
+            pos += len(line)
+            if pos > end:
+                break
+            p = line.decode(errors="replace").rstrip("\r\n").split(",")
+            if len(p) > i and p[i] and p[it].isdigit():
+                seen_add(st["scripts"], digest(p[i]), int(p[it]))
 
 
 def window_add(win, b, full=True):
@@ -251,14 +296,16 @@ def read_new(path, st, okey, hkey):
 
 def count_blocks(path, st, a, ban_start, t_now):
     window_bootstrap(path, st, "offset", "w24", t_now)
+    scripts_bootstrap(path, st)
     new = read_new(path, st, "offset", "header")
     if new is None:  # blocks.csv replaced: recount everything
         keep = {k: st[k] for k in ("agree_offset", "agree_header", "first_miss", "zkas_offset", "zkas_header",
                                    "zkas_kinds", "zkas_days", "shared_offset", "shared_header", "shared_count",
                                    "shared_first", "zw24", "zw24_ready", "pool_valid", "pool_share_t",
-                                   "pool_seen_t")}
+                                   "pool_seen_t", "pool_out", "pool_track_t", "peers_offset", "peers_header",
+                                   "peer_keys", "peers_first_t")}
         st.clear()
-        st.update(fresh_state() | keep | {"w24_ready": True})
+        st.update(fresh_state() | keep | {"w24_ready": True, "scripts_ready": True})
         new = read_new(path, st, "offset", "header") or []
     for b in new:
         k = b["kind"]
@@ -266,6 +313,8 @@ def count_blocks(path, st, a, ban_start, t_now):
         st["kinds"][k] = st["kinds"].get(k, 0) + 1
         if int(b["unix_time"]) >= t_now - DAY:
             window_add(st["w24"], b)
+        if b.get("payout_script"):
+            seen_add(st["scripts"], digest(b["payout_script"]), int(b["unix_time"]))
         key = f"{tag(b['extra_data']) or '(none)'}|{k}"
         st["tags"][key] = st["tags"].get(key, 0) + 1
         d = dt.datetime.fromtimestamp(int(b["unix_time"]), dt.timezone.utc).strftime("%Y-%m-%d")
@@ -340,10 +389,16 @@ def pool_parent_blocks(api, pid, since, timeout=3, max_pages=20):
     return out
 
 
-def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=20):
-    """Who mines at the testnet pool right now, read only from its API, without any address: connected miners, the
-    time of the last share (the pool's valid-share counter, followed in the state), and the hashrate of the
-    operator's own test miners (worker names in `own`) apart from everyone else's. None when the API does not answer."""
+def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=50, own_addresses=frozenset()):
+    """Who mines at the testnet pool right now, read only from its API: connected miners, the time of the last share
+    (the pool's valid-share counter, followed in the state), and the hashrate of the operator's own test miners apart
+    from everyone else's. A miner is the operator's own when its address is in `own_addresses` (--own) or, without
+    such a list, when its worker name is in `own`. Outside miners are kept in the state only as address digests with
+    their first and last time; nothing about them is published but counts. None when the API does not answer.
+
+    Workers come from /miners/{addr}/performance (hourly buckets, the newest is the current hour): /miners/{addr}
+    itself computes far more and took 4-7 s on the testnet pool (2026-12-16), longer than the 3 s timeout, so the
+    "at the pool now" line had been missing since the pool's history grew."""
     base = api.rstrip("/")
     try:
         with urllib.request.urlopen(f"{base}/metrics", timeout=timeout) as f:
@@ -354,23 +409,32 @@ def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=20):
             miners = [m.get("miner") for m in json.load(f) if m.get("miner")]
         own_hr, own_workers, other_hr, others = 0.0, 0, 0.0, 0
         for addr in miners:
-            with urllib.request.urlopen(f"{base}/api/pools/{pid}/miners/{urllib.parse.quote(addr)}",
+            with urllib.request.urlopen(f"{base}/api/pools/{pid}/miners/{urllib.parse.quote(addr)}/performance",
                                         timeout=timeout) as f:
-                workers = ((json.load(f).get("performance") or {}).get("workers") or {})
+                perf = json.load(f)
+            last = perf[-1] if isinstance(perf, list) and perf else {}
+            created = last.get("created")
+            if created and int(dt.datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()) < t_now - PERF_MAX_AGE:
+                continue
             outside = False
-            for name, w in workers.items():
+            for name, w in (last.get("workers") or {}).items():
                 hr = float((w or {}).get("hashrate") or 0)
                 if hr <= 0:
                     continue
-                if name.lstrip(".").lower() in own:
+                mine = addr.lower() in own_addresses if own_addresses else name.lstrip(".").lower() in own
+                if mine:
                     own_hr += hr
                     own_workers += 1
                 else:
                     other_hr += hr
                     outside = True
-            others += outside
-    except (OSError, ValueError, AttributeError, TypeError):
+            if outside:
+                others += 1
+                seen_add(st["pool_out"], digest(addr.lower()), t_now)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         return None
+    if st.get("pool_track_t") is None:
+        st["pool_track_t"] = t_now
     # the counter only grows while shares come in; it restarts at 0 with the pool
     if st["pool_valid"] is not None and valid > st["pool_valid"]:
         st["pool_share_t"] = t_now
@@ -390,6 +454,73 @@ def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=20):
         "other_miners": others,
         "other_hashrate": other_hr,
     }
+
+
+def count_peers(path, st):
+    """The monitor's peers.csv (outside peers per node and reading, as keyed hashes): first and last time of every
+    outside peer, read incrementally like blocks.csv."""
+    new = read_new(path, st, "peers_offset", "peers_header")
+    if new is None:
+        st.update(peers_offset=0, peers_header=None)
+        new = read_new(path, st, "peers_offset", "peers_header") or []
+    for r in new:
+        t = int(r["unix_time"])
+        if st.get("peers_first_t") is None:
+            st["peers_first_t"] = t
+        for k in (r.get("outside_keys") or "").split(";"):
+            if k:
+                seen_add(st["peer_keys"], k, t)
+
+
+def participation(st, a, pool_now, peer_rows, t_now):
+    """Outside participation in numbers (criterion 7), never with an address or IP: miners at the pool, addresses paid
+    by Sedra blocks (solo miners and any other pool) and nodes connected to the seeds, each now, in the last 24 h and
+    since its counter started, with the first time an outside one was seen."""
+    def summary(table, own=frozenset()):
+        outside = {k: v for k, v in table.items() if k not in own}
+        first = min((v[0] for v in outside.values()), default=None)
+        return {"outside_24h": sum(1 for v in outside.values() if v[1] >= t_now - DAY),
+                "outside_all": len(outside), "first_outside": first,
+                "own_24h": sum(1 for k, v in table.items() if k in own and v[1] >= t_now - DAY),
+                "own_all": sum(1 for k in table if k in own)}
+
+    out = {}
+    if a.pool_api and a.pool_id:
+        out["pool"] = summary(st["pool_out"]) | {
+            "since": st.get("pool_track_t"),
+            "connected_now": pool_now["connected_miners"] if pool_now else None,
+            "outside_now": pool_now["other_miners"] if pool_now else None}
+    out["payouts"] = summary(st["scripts"], a.own_script_digests) | {
+        "since": min((v[0] for v in st["scripts"].values()), default=None)}
+    latest = {}
+    for r in peer_rows:
+        latest[r["node"]] = r
+    if latest or st.get("peers_first_t") is not None:
+        out["peers"] = summary(st["peer_keys"]) | {
+            "since": st.get("peers_first_t"),
+            "now": {n: int(r["outside_inbound"] or 0) + int(r["outside_outbound"] or 0) for n, r in latest.items()
+                    if int(r["unix_time"]) >= t_now - STALE_SECONDS}}
+    return out
+
+
+def load_details(path):
+    """The monitor's recent_blocks.json: {hash: details} of the newest Sedra blocks (parents, coinbase outputs, the
+    SDM1 commitment of a merged block). Empty when the monitor does not write it."""
+    try:
+        with open(path) as f:
+            return {d["hash"]: d for d in json.load(f) if isinstance(d, dict) and d.get("hash")}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def load_own(path):
+    """The operator's own identities (--own, a private file, see status_assets/own.example.json): worker names, pool
+    miner addresses and Sedra payout scripts (hex). Never published; the page shows counts only."""
+    if not path:
+        return {}
+    with open(path) as f:
+        own = json.load(f)
+    return {k: [str(x).strip().lower() for x in own.get(k, []) if str(x).strip()] for k in ("workers", "addresses", "scripts")}
 
 
 FOUND_CATS = ("all", "sdr-merged", "sdr-native", "zkas", "kas", "shared")
@@ -658,6 +789,7 @@ def build(a):
     count_agreement(os.path.join(a.monitor_dir, "agreement.csv"), st, ignored)
     count_zkas(os.path.join(a.monitor_dir, "zkas_blocks.csv"), st, t_now)
     count_shared(os.path.join(a.monitor_dir, "shared_parents.csv"), st)
+    count_peers(os.path.join(a.monitor_dir, "peers.csv"), st)
     window_prune(st["w24"], t_now)
     window_prune(st["zw24"], t_now)
 
@@ -765,11 +897,15 @@ def build(a):
     kas_blocks = pool_now = None
     if a.pool_api and a.pool_id:
         kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since)
-        pool_now = pool_activity(a.pool_api, a.pool_id, a.own_worker, st, t_now)
+        pool_now = pool_activity(a.pool_api, a.pool_id, a.own_worker, st, t_now, own_addresses=a.own_addresses)
     # the monitor's last readings of both chains: a pool Kaspa block newer than that waits for the next run (the pool
     # records a block after it has submitted the Sedra and ZKas blocks of the same share, so an older one is matched)
     seen = [max((int(b["unix_time"]) for b in rows), default=0) for rows in (recent, zrecent) if rows]
     found = found_blocks(recent, zrecent, kas_blocks, found_since, until=min(seen) if seen else None)
+    details = load_details(os.path.join(a.monitor_dir, "recent_blocks.json"))
+    for g in found["rows"]:
+        if g["sdr"]:
+            g["sdr"]["details"] = g["sdr"]["hash"] in details
     found_status = {
         "since": found_since,
         "kas_known": kas_blocks is not None,
@@ -815,6 +951,8 @@ def build(a):
         "seeds": a.seed,
         "pool": a.pool,
         "pool_now": pool_now,
+        "participation": participation(st, a, pool_now, tail_rows(os.path.join(a.monitor_dir, "peers.csv"), 200_000),
+                                       t_now),
         "zkas": zkas,
         "shared_parents": {"count": st["shared_count"], "first": st["shared_first"],
                            "recent": [{k: r[k] for k in ("unix_time", "parent_prefix", "sedra_hash", "zkas_hash")}
@@ -833,6 +971,7 @@ def build(a):
 
     write_atomic(os.path.join(a.out, "status.json"), json.dumps(status, indent=1))
     write_atomic(os.path.join(a.out, "index.html"), render(status, a, phase_key, hash_series, ver))
+    write_atomic(os.path.join(a.out, BLOCKS_PAGE), blocks_page(status, details, ver, a.own_script_digests))
     write_atomic(state_path, json.dumps(st))
     if a.publish:
         publish(a.out, a.publish)
@@ -864,6 +1003,112 @@ def copy_assets(out):
     return h.hexdigest()[:10]
 
 
+def participation_panel(s, a):
+    """Outside participation (criterion 7) in numbers: who mines at the pool, who is paid by Sedra blocks, which
+    nodes connect to the seeds. Counts only; the operator's own addresses, workers and hosts come from the settings."""
+    e = html.escape
+    p = s.get("participation") or {}
+
+    def when(t):
+        return utc(t) if t else '<span class="muted">none yet</span>'
+
+    def since(x):
+        return f'<span class="muted small">since {utc(x["since"])}</span>' if x.get("since") else ""
+
+    rows = []
+    pool = p.get("pool")
+    if pool:
+        now = "-" if pool["outside_now"] is None else f'{pool["outside_now"]:,}'
+        conn = "" if pool["connected_now"] is None else f' <span class="muted small">({pool["connected_now"]:,} connected now, ours included)</span>'
+        rows.append(f'<tr><td>Miners at the testnet pool (by address){conn}</td><td class=num>{now}</td>'
+                    f'<td class=num>{pool["outside_24h"]:,}</td><td class=num>{pool["outside_all"]:,} {since(pool)}</td>'
+                    f'<td>{when(pool["first_outside"])}</td></tr>')
+    pay = p.get("payouts")
+    if pay:
+        own = (f' <span class="muted small">(ours: {pay["own_24h"]:,} in 24 h)</span>' if a.own_script_digests else "")
+        rows.append(f'<tr><td>Addresses paid by Sedra blocks (solo miners and other pools){own}</td><td class=num>-</td>'
+                    f'<td class=num>{pay["outside_24h"]:,}</td><td class=num>{pay["outside_all"]:,} {since(pay)}</td>'
+                    f'<td>{when(pay["first_outside"])}</td></tr>')
+    peers = p.get("peers")
+    if peers:
+        now = " · ".join(f"{e(n)} {c:,}" for n, c in sorted(peers["now"].items())) or "-"
+        rows.append(f'<tr><td>Nodes connected to our seeds</td><td class=num>{now}</td>'
+                    f'<td class=num>{peers["outside_24h"]:,}</td><td class=num>{peers["outside_all"]:,} {since(peers)}</td>'
+                    f'<td>{when(peers["first_outside"])}</td></tr>')
+    if not rows:
+        return ""
+    unset = ("" if a.own_script_digests else " The settings list no payout scripts of ours yet, so every paid address "
+             "counts as outside.")
+    return f"""<section id="participation" class="panel"><h2>Outside participation</h2>
+<p class="muted small">People outside this project, in numbers (pass criterion 7). Ours are not counted: the operator's
+pool addresses and workers ({e(", ".join("." + w for w in a.own_worker))}), our payout addresses and our own hosts, as
+listed in this page's settings.{unset} No address or IP is published. A node is counted by a keyed hash of its address,
+so a node that reconnects counts once and a node whose address changes may count twice. The counters started at the
+times shown; the first outside one is the time it was first seen.</p>
+<div class="scroll"><table><thead><tr><th>outside</th><th class=num>now</th><th class=num>last 24 h</th><th class=num>all</th><th>first seen</th></tr></thead>
+<tbody>{"".join(rows)}</tbody></table></div>
+</section>"""
+
+
+def blocks_page(s, details, ver, own_digests=frozenset()):
+    """blocks.html: the details of the Sedra blocks the "Blocks found" list shows, from the monitor's getBlock calls on
+    the reference node: parents, coinbase outputs and, for a merged-mined block, the SDM1 commitment its Kaspa parent's
+    coinbase carries. One static page, rewritten every minute; it keeps no history. Payout scripts are not shown (only
+    whether one is ours, from --own): the chain has them, this page lists no addresses."""
+    e = html.escape
+    v = f"?v={ver}"
+    items = []
+    for r in s["blocks_found"]["rows"]:
+        b = r["sdr"]
+        d = details.get(b["hash"]) if b else None
+        if not d:
+            continue
+        def whose(o):
+            if not own_digests:
+                return ""
+            return " · ours" if digest(o.get("script") or "") in own_digests else " · not ours"
+
+        outs = "".join(f'<li>{o["value"] / 1e8:,.8f} SDR{whose(o)}</li>' for o in d.get("coinbase_outputs") or [])
+        parents = "".join(f'<li class="mono hash">{e(h)}</li>' for h in d.get("parents") or [])
+        if b["kind"] == "merged":
+            c = d.get("commitment") or ""
+            k = r["kas"]
+            if k:
+                kas = (f'<p>Kaspa parent: the Kaspa testnet-10 block <a class="mono hash" href="{KAS_EXPLORER}{e(k["hash"])}" '
+                       f'rel="noopener">{e(k["hash"])}</a>. Its coinbase payload carries the commitment below exactly once '
+                       f'(on the explorer: the coinbase transaction\'s payload, in hex).</p>')
+            else:
+                kas = (f'<p>Kaspa parent: a Kaspa testnet-10 header whose hash starts with <span class="mono">'
+                       f'{e(r["parent_prefix"] or "")}</span> (the block\'s nonce). It met this block\'s target but not '
+                       f'Kaspa\'s, so it is not a Kaspa block and no explorer has it: the header, its coinbase and the '
+                       f'Merkle branch travel inside this Sedra block, and every node checks them (SIP-0001 §4.4).</p>')
+            merged = (f'{kas}<p>SDM1 commitment (SIP-0001 §4.2, computed from this block\'s header):<br>'
+                      f'<span class="mono hash">{e(c)}</span><br><span class="muted small">hex: '
+                      f'<span class="mono hash">{e(c.encode().hex())}</span></span></p>')
+        else:
+            merged = "<p>Native block: mined directly on Sedra, without a Kaspa parent.</p>"
+        items.append(f"""<section class="panel" id="{e(b['hash'])}"><h2 class="mono hash">{e(b['hash'])}</h2>
+<p>DAA {b['daa']:,} · {utc_s(r['unix_time'])} · {'merged-mined' if b['kind'] == 'merged' else 'native'}{' · red' if b.get('red') else ''}{f" · tag {e(b['tag'])}" if b.get('tag') else ''}</p>
+{merged}
+<h3>Coinbase outputs (amounts)</h3><ul class="plain">{outs or '<li class="muted">none</li>'}</ul>
+<h3>Direct parents</h3><ul class="plain">{parents}</ul>
+</section>""")
+    body = "\n".join(items) or '<section class="panel"><p class="muted">No block details yet.</p></section>'
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Block details · Sedra testnet</title>
+<link rel="stylesheet" href="{ASSETS}/status.css{v}"></head><body><main>
+<section class="panel"><h1>Block details</h1>
+<p>The Sedra testnet blocks of the <a href="index.html#found">Blocks found</a> list, as the reference node returns them
+(getBlock), updated <b>{utc_s(s['generated'])}</b>. Older blocks drop off; nothing here is kept. To check a block
+yourself, run a node (<a href="index.html#join">join</a>) and ask it for the hash: your node checked the block's proof
+of work, and for a merged-mined block the Kaspa header, the coinbase commitment and the Merkle branch, before it accepted
+it. For a row with a Kaspa block, the commitment is also visible on the public Kaspa testnet-10 explorer.</p>
+<p class="small"><b>TEST NETWORK.</b> Testnet coins have no value.</p></section>
+{body}
+</main></body></html>
+"""
+
+
 def publish(out, target):
     """Copies the page to the public web host in one rsync call. The key used should be restricted on that host to
     this one directory (rrsync -wo), see contrib/testnet/README.md. --delay-updates puts all changed files in place at
@@ -879,7 +1124,7 @@ def publish(out, target):
         print(f"not published: no live SSH master on {sock} (sedra-testnet-link.service down?)")
         return
     files = [os.path.join(out, ASSETS), os.path.join(out, reports.DIR), os.path.join(out, "status.json"),
-             os.path.join(out, "index.html")]
+             os.path.join(out, BLOCKS_PAGE), os.path.join(out, "index.html")]
     subprocess.run(["rsync", "-rt", "--delay-updates", "--chmod=D755,F644", "--timeout=30", *files, target], check=True)
 
 
@@ -974,15 +1219,17 @@ def found_panel(s, v):
             return '<span class="muted">-</span>'
         red = ' <span class="pill bad">red</span>' if b.get("red") else ""
         kind = "" if b["kind"] == "merged" else ' <span class="muted small">native</span>'
+        more = (f' · <a href="{BLOCKS_PAGE}#{e(b["hash"])}">details</a>' if b.get("details") else "")
         return (f'<span class="num">{what} {b["daa"]:,}</span>{kind}{red}'
-                f'<div class="muted small mono">{e(b["hash"][:16])}…</div>')
+                f'<div class="muted small mono">{e(b["hash"][:16])}…{more}</div>')
 
     def kas_cell(r):
         k = r["kas"]
         if k:
             st = f' <span class="pill {"ok" if k["status"] == "confirmed" else "bad" if k["status"] == "orphaned" else "wait"}">{e(k["status"])}</span>' if k["status"] else ""
-            return (f'<b class="coin-kas">KAS block</b>{st}<div class="muted small mono">{e(k["hash"][:16])}…'
-                    f'{f" · DAA {k['height']:,}" if k["height"] else ""}</div>')
+            return (f'<b class="coin-kas">KAS block</b>{st}{f" <span class=\"muted small\">DAA {k['height']:,}</span>" if k["height"] else ""}'
+                    f'<div class="small mono hash"><a href="{KAS_EXPLORER}{e(k["hash"])}" rel="noopener" '
+                    f'title="this block on the Kaspa testnet-10 explorer">{e(k["hash"])}</a></div>')
         if r["parent_prefix"]:
             return f'<span class="muted small">share, not a Kaspa block</span><div class="muted small mono">{e(r["parent_prefix"])}…</div>'
         return '<span class="muted">-</span>'
@@ -1020,7 +1267,11 @@ def found_panel(s, v):
 chain's target on its own: a share can be a Sedra block, a ZKas block, a Kaspa block, or several at once. The Kaspa
 header is the proof; a Kaspa block is not needed. How often a share counts for more than one coin depends on the pool's
 share difficulty and on each network's difficulty, so the mix changes with the miners and over time; the line below
-gives the measured numbers. Native Sedra blocks (mined directly, without Kaspa) have their own rows. <i>Corrected
+gives the measured numbers. Native Sedra blocks (mined directly, without Kaspa) have their own rows. A Kaspa block's
+full hash links to the public Kaspa testnet-10 explorer, where its coinbase shows the <code>SDM1</code> commitment of the
+Sedra block in the same row (see <a href="{BLOCKS_PAGE}">block details</a>). In the other rows the Kaspa header met the
+Sedra or ZKas target but not Kaspa's: it is the proof inside the Sedra or ZKas block, not a Kaspa block, so no Kaspa
+explorer has it. <i>Corrected
 2026-12-01: an earlier version said that most Sedra and ZKas blocks come from shares that are not Kaspa blocks, and
 that all three at once is rare. Corrected again 2026-12-01 (16:40 UTC): the first correction said that most
 merged-mined Sedra blocks here are Kaspa blocks too, which did not hold with the operator's test miner; this page now
@@ -1368,7 +1619,7 @@ is the first 8 bytes of its parent's hash.</p>
 <div class="top-inner">
 <a class="brand" href="{e(links['home_url'])}" title="Back to puddlepool.com"><span class="halo"><img src="{ASSETS}/logo.svg{v}" alt=""></span>
 <span class="brand-text"><span class="brand-name">puddlepool.com</span><span class="brand-badge">Sedra testnet status</span></span></a>
-<nav class="top-nav"><a href="#about">What is this?</a><a href="{reports.DIR}/">Reports</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#found">Found</a><a href="#nodes">Nodes</a>
+<nav class="top-nav"><a href="#about">What is this?</a><a href="{reports.DIR}/">Reports</a><a href="#join">Join</a><a href="#criteria">Pass criteria</a><a href="#blocks">Blocks</a><a href="#found">Found</a><a href="#participation">Participation</a><a href="#nodes">Nodes</a>
 <a href="{e(links['home_url'])}">← puddlepool.com</a>
 <button type="button" class="theme-btn" id="theme-btn" hidden aria-label="Switch light or dark theme">◐</button></nav>
 </div></header>
@@ -1434,6 +1685,8 @@ The final verdict is the dated public report, not this page.</p>
 
 {found_panel(s, v)}
 
+{participation_panel(s, a)}
+
 <section id="nodes" class="panel"><h2>Nodes</h2>
 <p class="muted small">Upgraded nodes run the new Rust node (sedra-rusty, release with merged mining); the old node runs the
 unchanged Go sedrad as a control. "Reports" is the version the node itself returns over RPC (the Rust node reports its
@@ -1475,11 +1728,21 @@ def main():
     ap.add_argument("--pool-id", default="", help="the testnet pool's id in that API, e.g. kas-tn10-sdr-testnet")
     ap.add_argument("--own-worker", action="append", default=[], help="worker name of the operator's own test miner, "
                     f"shown as \"our own test miner\" (repeatable; default: {', '.join(OWN_WORKERS)})")
+    ap.add_argument("--own", default="", help="private JSON of the operator's own identities: workers, pool miner "
+                    "addresses, Sedra payout scripts (hex), see status_assets/own.example.json; never published")
     ap.add_argument("--publish", default="", help="rsync target, e.g. testnetlink@host:/ (a restricted key, see README)")
     for k, v in DEFAULTS.items():
         ap.add_argument("--" + k.replace("_", "-"), dest=k, default="", help=f"link (default {v})")
     a = ap.parse_args()
     a.own_worker = tuple(w.lstrip(".").lower() for w in a.own_worker) or OWN_WORKERS
+    try:
+        own = load_own(a.own)
+    except (OSError, ValueError) as exc:
+        ap.error(f"--own {a.own}: {exc}")
+    a.own_worker = tuple(dict.fromkeys(a.own_worker + tuple(w.lstrip(".") for w in own.get("workers", []))))
+    a.own_worker = tuple(dict.fromkeys(a.own_worker + tuple(w + "b" for w in a.own_worker if not w.endswith("b"))))
+    a.own_addresses = frozenset(own.get("addresses", []))
+    a.own_script_digests = frozenset(digest(x) for x in own.get("scripts", []))
     for k in ("software", "about"):
         pairs = {}
         for item in getattr(a, k):

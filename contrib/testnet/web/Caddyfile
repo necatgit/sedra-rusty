@@ -11,7 +11,7 @@ testnet.puddlepool.com {
 	# script-src: the hash is that of the one inline script in index.html (theme before first paint);
 	# tests/test_status_page.py fails when the two differ
 	# the page and its data change every minute; the assets carry a ?v= content hash
-	@live path / /index.html /status.json
+	@live path / /index.html /status.json /blocks.html
 	header @live Cache-Control "no-cache"
 	header /status_assets/* Cache-Control "public, max-age=86400"
 	header {

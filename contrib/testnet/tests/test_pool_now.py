@@ -30,7 +30,7 @@ class FakePool:
     """The pool API parts the page reads: share counter, connected miners, miner list, per-miner workers."""
 
     def __init__(self, connected, workers, valid=100):
-        self.connected, self.workers, self.valid = connected, workers, valid
+        self.connected, self.workers, self.valid, self.slow = connected, workers, valid, 0
         pool = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -44,9 +44,14 @@ class FakePool:
                     body = json.dumps({"pool": {"id": "p", "poolStats": {"connectedMiners": pool.connected}}})
                 elif path == "/api/pools/p/miners":
                     body = json.dumps([{"miner": m, "hashrate": 1} for m in pool.workers])
+                elif path.startswith("/api/pools/p/miners/") and path.endswith("/performance"):
+                    addr = path.split("/")[5].replace("%3A", ":")
+                    now = time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime())
+                    body = json.dumps([{"created": "2026-01-01T00:00:00Z", "workers": {}},
+                                       {"created": now, "workers": pool.workers.get(addr, {})}])
                 elif path.startswith("/api/pools/p/miners/"):
-                    addr = path.rsplit("/", 1)[1].replace("%3A", ":")
-                    body = json.dumps({"performance": {"workers": pool.workers.get(addr, {})}})
+                    time.sleep(pool.slow)  # the full miner page: 4-7 s on the real pool (2026-12-16)
+                    body = "{}"
                 else:
                     body = "[]"
                 self.send_response(200)

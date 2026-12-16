@@ -1,0 +1,6 @@
+{
+  "_comment": "The operator's own identities for status_page.py --own. Keep the real file private (e.g. /etc/sedra-testnet/own.json, mode 640): the page publishes counts only. workers: pool worker names (a 'b' variant is added). addresses: the pool miner addresses (kaspatest:...). scripts: Sedra payout scripts as blocks.csv writes them (hex), e.g. the solo miner's and the pool's.",
+  "workers": ["operator", "actcheck", "testminer", "noaux", "diag"],
+  "addresses": ["kaspatest:qq..."],
+  "scripts": ["20...ac"]
+}

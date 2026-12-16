@@ -409,3 +409,6 @@ tr.rare .found-label { color: var(--gold); }
   .top-nav a { white-space: nowrap; }
   .theme-btn { width: 28px; height: 28px; flex-shrink: 0; margin-left: auto; }
 }
+
+/* full block hashes (Kaspa explorer links, block details) wrap instead of widening the table */
+.hash{word-break:break-all;overflow-wrap:anywhere}

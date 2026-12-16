@@ -4,6 +4,8 @@
 # ALERT lines go to the journal: journalctl -u sedra-testnet-monitor | grep ALERT
 # D11 (2026-11-25): the testnet pool also merges a private ZKas test chain. To show it on the status page (proposed
 # criterion 9), add --zkas zkas=grpc://<zkas node>:16820 (gRPC reachable from this host only; no --unsaferpc needed).
+# Outside peers (criterion 7, peers.csv): --own-host and --own-peer name this project's own hosts, so the seeds' links
+# to each other do not count; private and loopback addresses never count. Only keyed hashes are written, never an IP.
 [Unit]
 Description=Sedra public testnet monitor (SIP-0003 pass criteria)
 After=network-online.target
@@ -13,7 +15,7 @@ User=sedra
 Environment=SEDRACTL=/opt/sedrad-v2.0.0/sedractl
 ExecStart=/opt/sedra-testnet/sedra-testnet-monitor --out /var/lib/sedra-testnet-monitor \
   --node seed1=grpc://127.0.0.1:22210 --node seed2=grpc://127.0.0.1:22220 --node old-go=sedractl://127.0.0.1:22230 \
-  --interval 60 --depth 100
+  --own-host <seed1-host> --own-peer <seed2-ip> --interval 60 --depth 100
 Restart=on-failure
 RestartSec=30
 MemoryMax=512M
