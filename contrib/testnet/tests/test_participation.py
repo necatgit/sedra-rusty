@@ -150,46 +150,128 @@ class BlockViewTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_explorer_link_and_block_details(self):
+    def test_every_listed_row_has_details_and_a_day_of_history(self):
+        # 2026-12-16: Nec clicked a three-coin row whose Sedra block was no longer in blocks.html (it kept only the
+        # monitor's newest Sedra blocks) and the ZKas side was not shown at all
         fixtures.make(self.mon, "merged", step=20, zkas=True)
         rows = [ln.split(",") for ln in read(os.path.join(self.mon, "blocks.csv")).splitlines()[1:]]
-        merged = [r for r in rows if r[5] == "merged"][-2:]  # the two newest merged blocks
+        t, prefix, sdr_hash, zkas_hash = read(os.path.join(self.mon, "shared_parents.csv")).splitlines()[-1].split(",")
+        sdr = next(r for r in rows if r[1] == sdr_hash)
         native = [r for r in rows if r[5] == "native"][-1]
-        kas_hash = merged[-1][11] + "11" * 24
-        created = dt.datetime.fromtimestamp(int(merged[-1][0]), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        details = [{"hash": r[1], "parents": ["ee" * 32], "bits": 1, "commitment": f"SDM1commitment{i}" if r[5] == "merged" else None,
-                    "coinbase_outputs": [{"script": r[9], "value": 50_000_000_000}]}
-                   for i, r in enumerate([*merged, native])]
+        kas_hash = prefix + "11" * 24
+        created = dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        sdm1, zkm1 = "SDM1mJyoGltLQmnLUdTbRjMvGbr_WdiqoLNfTONVPncyMLk", "ZKM1" + "ff794f13" * 8
         with open(os.path.join(self.mon, "recent_blocks.json"), "w") as f:
-            json.dump(details, f)
+            json.dump([{"hash": sdr_hash, "parents": ["ee" * 32], "commitment": sdm1,
+                        "coinbase_outputs": [{"script": sdr[9], "value": 50_000_000_000}]},
+                       {"hash": native[1], "parents": ["dd" * 32], "commitment": None,
+                        "coinbase_outputs": [{"script": native[9], "value": 50_000_000_000}]}], f)
+        with open(os.path.join(self.mon, "zkas_recent_blocks.json"), "w") as f:
+            json.dump([{"hash": zkas_hash, "parents": [], "commitment": zkm1, "coinbase_outputs": []}], f)
         pool = BlocksPool([{"poolId": "p", "blockHeight": 7, "hash": kas_hash, "status": "confirmed",
                             "created": created}])
         try:
-            s, page = run_page(self.mon, self.www, "--pool-api", pool.url, "--pool-id", "p",
-                               "--own", self.own(merged[-1][9]))
+            s, page = run_page(self.mon, self.www, "--pool-api", pool.url, "--pool-id", "p", "--own", self.own(sdr[9]))
         finally:
             pool.close()
         self.assertIn(f'href="{status_page.KAS_EXPLORER}{kas_hash}"', page)
-        self.assertIn(f">{kas_hash}</a>", page)
         self.assertIn("not a Kaspa block, so no Kaspa\nexplorer has it", page)
-        self.assertIn(f'href="{status_page.BLOCKS_PAGE}#{merged[-1][1]}"', page)
+        self.assertIn(f'href="{status_page.BLOCKS_PAGE}#p{prefix}"', page)
         view = read(os.path.join(self.www, status_page.BLOCKS_PAGE))
-        self.assertIn(f'id="{merged[-1][1]}"', view)
-        self.assertIn("SDM1commitment1", view)
-        self.assertIn("SDM1commitment1".encode().hex(), view)
-        self.assertIn(f'{status_page.KAS_EXPLORER}{kas_hash}', view)
-        self.assertIn("SDM1commitment0", view)  # the other merged block: a share, not a Kaspa block
-        self.assertIn("so it is not a Kaspa block and no explorer has it", view)
-        self.assertIn("Native block", view)
-        self.assertIn("500.00000000 SDR · ours", view)
-        for r in [*merged, native]:
+        listed = s["blocks_found"]["rows"]
+        for r in listed:  # every row of the list is in the block view
+            self.assertIn(f'id="{r["id"]}"', view)
+        self.assertEqual(view.count('<section class="panel block"'), len(listed))
+        for text in (sdm1, sdm1.encode().hex(), zkm1, zkas_hash, kas_hash, f"{status_page.KAS_API}{kas_hash}",
+                     'id="how"', "blocks.js", "500.00000000 SDR · ours"):
+            self.assertIn(text, view)
+        for r in rows:
             self.assertNotIn(r[9], view)  # payout scripts are never listed
+        # the history: one file per hour, every row with a Kaspa parent, the commitments as in the payload
+        hist = os.path.join(self.www, status_page.HISTORY)
+        index = json.loads(read(os.path.join(hist, "index.json")))
+        self.assertTrue(index)
+        hour = dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H")
+        rec = next(r for r in json.loads(read(os.path.join(hist, hour + ".json"))) if r["p"] == prefix)
+        self.assertEqual((rec["kas"]["hash"], rec["sdr"]["c"], rec["zkas"]["c"]), (kas_hash, sdm1, zkm1))
+        # a later run no longer has the details (monitor window passed, pool list shorter): the history keeps them
+        os.remove(os.path.join(self.mon, "recent_blocks.json"))
+        os.remove(os.path.join(self.mon, "zkas_recent_blocks.json"))
+        old = os.path.join(hist, "2000-01-01T00.json")
+        with open(old, "w") as f:
+            f.write("[]")
+        run_page(self.mon, self.www)
+        rec = next(r for r in json.loads(read(os.path.join(hist, hour + ".json"))) if r["p"] == prefix)
+        self.assertEqual((rec["kas"]["hash"], rec["sdr"]["c"], rec["zkas"]["c"]), (kas_hash, sdm1, zkm1))
+        self.assertFalse(os.path.exists(old))  # older than a day: deleted
+        self.assertNotIn("2000-01-01T00", read(os.path.join(hist, "index.json")))
 
     def own(self, script):
         path = os.path.join(self.tmp.name, "own.json")
         with open(path, "w") as f:
             json.dump({"scripts": [script]}, f)
         return path
+
+
+class PagedPool:
+    """The pool's block list in pages of 100, newest first, the parent's Kaspa blocks between its aux entries; counts
+    the pages asked for."""
+
+    def __init__(self, blocks):
+        import http.server
+        import threading
+        self.blocks, self.pages = blocks, []
+        pool = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                page = int(self.path.split("page=")[1].split("&")[0])
+                pool.pages.append(page)
+                body = json.dumps(pool.blocks[page * 100:(page + 1) * 100])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class KasBlocksTest(unittest.TestCase):
+    def test_all_kaspa_blocks_of_the_window_incrementally(self):
+        # 2026-12-16: 44,159 Kaspa blocks a day; 20 pages of 100 (aux entries included) covered about 23 minutes of the
+        # 3 h window, so most rows had no Kaspa block and the counts were too low
+        now = 1_800_000_000
+
+        def entry(i, pid="p", status="confirmed"):
+            t = now - i  # one entry a second, newest first
+            created = dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            return {"poolId": pid, "hash": "%064x" % i, "blockHeight": i, "created": created, "status": status}
+
+        blocks = [entry(i, "p" if i % 3 == 0 else "p-sedra") for i in range(9000)]  # 3,000 Kaspa blocks in 2.5 h
+        pool = PagedPool(blocks)
+        try:
+            st = status_page.fresh_state()
+            got = status_page.pool_parent_blocks(pool.url, "p", now - 3 * 3600, st)
+            self.assertEqual(len(got), 3000)
+            self.assertGreater(max(pool.pages), 20)
+            # later: 300 new entries, and a block 20 min old was orphaned meanwhile
+            pool.blocks = [entry(i) for i in range(-300, 0) if i % 3 == 0] + blocks
+            pool.blocks = [dict(b, poolId="p", status="orphaned") if b["hash"] == "%064x" % 1200 else b for b in pool.blocks]
+            pool.pages.clear()
+            got = status_page.pool_parent_blocks(pool.url, "p", now - 3 * 3600, st)
+        finally:
+            pool.close()
+        self.assertEqual(len(got), 3100)
+        self.assertLessEqual(max(pool.pages), 25)  # only back to 30 min before the newest known block
+        self.assertEqual({b["status"] for b in got if b["hash"] == "%064x" % 1200}, {"orphaned"})
 
 
 class AssetsTest(unittest.TestCase):

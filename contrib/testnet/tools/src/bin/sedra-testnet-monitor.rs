@@ -113,12 +113,14 @@ struct Opts {
     own_peers: Vec<IpAddr>,
     own_hosts: Vec<String>,
     genesis: Hash,
+    zkas_genesis: Hash,
+    print: Option<RpcHash>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: sedra-testnet-monitor --out DIR --node NAME=grpc://HOST:PORT [--node ...] [--zkas NAME=grpc://HOST:PORT] \
-         [--interval SECS] [--depth DAA] [--from HASH] [--once] [--own-peer IP]... [--own-host HOST]... [--genesis HASH]"
+         [--interval SECS] [--depth DAA] [--from HASH] [--once] [--own-peer IP]... [--own-host HOST]... [--genesis HASH] [--zkas-genesis HASH] [--print HASH]"
     );
     std::process::exit(2)
 }
@@ -127,6 +129,7 @@ fn parse() -> Opts {
     let (mut out, mut nodes, mut interval, mut depth, mut from, mut once) = (None, Vec::new(), 60, 100, None, false);
     let mut zkas = None;
     let (mut own_peers, mut own_hosts, mut genesis) = (Vec::new(), Vec::new(), TESTNET_GENESIS.hash);
+    let (mut zkas_genesis, mut print) = (Hash::from_str(ZKAS_TESTNET_GENESIS).unwrap(), None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
@@ -149,6 +152,8 @@ fn parse() -> Opts {
             "--own-peer" => own_peers.push(val().parse().unwrap_or_else(|_| usage())),
             "--own-host" => own_hosts.push(val()),
             "--genesis" => genesis = Hash::from_str(&val()).unwrap_or_else(|_| usage()),
+            "--zkas-genesis" => zkas_genesis = Hash::from_str(&val()).unwrap_or_else(|_| usage()),
+            "--print" => print = Some(RpcHash::from_str(&val()).unwrap_or_else(|_| usage())),
             _ => usage(),
         }
     }
@@ -166,6 +171,8 @@ fn parse() -> Opts {
         own_peers,
         own_hosts,
         genesis,
+        zkas_genesis,
+        print,
     }
 }
 
@@ -417,21 +424,45 @@ fn peers_line(t: u64, node: &str, peers: &[RpcPeerInfo], own: &[IpAddr], salt: &
     format!("{t},{node},{inb},{outb},{oin},{oout},{},{}", keys.join(";"), agents.join(";"))
 }
 
-/// Details of the newest Sedra blocks for the status page (`recent_blocks.json`), newest last.
-#[derive(Default)]
+/// The commitment a merged block's Kaspa parent carries in its coinbase payload, as the payload has it (ASCII):
+/// Sedra `SDM1` + base64url of H("sedra_aux_bind1" || genesis || nonce-free header hash) (SIP-0001 §4.2); ZKas `ZKM1` +
+/// lowercase hex of H("zkas_aux_bind1" || genesis || nonce-free header hash) (zkas-rusty `AuxPow::bound_commitment`).
+fn commitment(chain: usize, genesis: Hash, header: &Header) -> String {
+    let nonce_free = AuxPow::nonce_free_header_hash(header);
+    if chain == SEDRA {
+        String::from_utf8_lossy(&AuxPow::tagged_commitment(AuxPow::commitment(genesis, nonce_free))).to_string()
+    } else {
+        let mut h = kaspa_hashes::BlockHash::new();
+        h.update(b"zkas_aux_bind1").update(genesis).update(nonce_free);
+        format!("ZKM1{}", h.finalize())
+    }
+}
+
+/// Details of the newest blocks of one chain for the status page's block view (`recent_blocks.json` for Sedra,
+/// `zkas_recent_blocks.json` for ZKas), newest last. Read back at start, so a restart keeps them.
 struct Details {
+    chain: usize,
+    genesis: Hash,
+    file: &'static str,
     blocks: VecDeque<serde_json::Value>,
 }
 
 impl Details {
-    const KEEP: usize = 3_000;
+    /// About 3 h of Sedra blocks at the testnet's rate (native and merged), more than the page's 3 h window.
+    const KEEP: usize = 12_000;
 
-    fn add(&mut self, b: &RpcBlock, kind: &str, genesis: Hash) {
+    fn new(chain: usize, genesis: Hash, dir: &Path) -> Self {
+        let file = if chain == SEDRA { "recent_blocks.json" } else { "zkas_recent_blocks.json" };
+        let blocks = fs::read(dir.join(file))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+            .map(VecDeque::from)
+            .unwrap_or_default();
+        Self { chain, genesis, file, blocks }
+    }
+
+    fn details(&self, b: &RpcBlock, kind: &str) -> serde_json::Value {
         let header = Header::from(&b.header);
-        let commitment = (kind == "merged").then(|| {
-            let tagged = AuxPow::tagged_commitment(AuxPow::commitment(genesis, AuxPow::nonce_free_header_hash(&header)));
-            String::from_utf8_lossy(&tagged).to_string()
-        });
         let outputs: Vec<serde_json::Value> = b
             .transactions
             .first()
@@ -442,26 +473,35 @@ impl Details {
                     .collect()
             })
             .unwrap_or_default();
-        self.blocks.push_back(serde_json::json!({
+        serde_json::json!({
             "hash": b.header.hash.to_string(),
+            "daa": b.header.daa_score,
             "parents": b.header.direct_parents().iter().map(|h| h.to_string()).collect::<Vec<_>>(),
             "bits": b.header.bits,
             "coinbase_outputs": outputs,
-            "commitment": commitment,
-        }));
+            "commitment": (kind == "merged").then(|| commitment(self.chain, self.genesis, &header)),
+        })
+    }
+
+    fn add(&mut self, b: &RpcBlock, kind: &str) {
+        let d = self.details(b, kind);
+        self.blocks.push_back(d);
         while self.blocks.len() > Self::KEEP {
             self.blocks.pop_front();
         }
     }
 
     fn write(&self, dir: &Path) {
-        let tmp = dir.join(".recent_blocks.json.tmp");
+        let tmp = dir.join(format!(".{}.tmp", self.file));
         if fs::write(&tmp, serde_json::Value::Array(self.blocks.iter().cloned().collect()).to_string()).is_ok() {
-            fs::rename(&tmp, dir.join("recent_blocks.json")).ok();
+            fs::rename(&tmp, dir.join(self.file)).ok();
         }
     }
 }
 
+/// zkas-rusty's testnet genesis (`zkasd --testnet --netsuffix=10`, the pool's private ZKas test chain); --zkas-genesis
+/// for another.
+const ZKAS_TESTNET_GENESIS: &str = "d5d97eecaa0bad6a4a05627bcb4d99aa22f1632458e18a7b2b30e2fd5b4c2f9b";
 const SEDRA: usize = 0;
 const ZKAS: usize = 1;
 const BLOCKS_HEADER: &str =
@@ -508,7 +548,7 @@ async fn follow_chain(
     st: &mut State,
     parents: &mut Parents,
     sink: RpcHash,
-    mut details: Option<(&mut Details, Hash)>,
+    mut details: Option<&mut Details>,
 ) -> Result<Vec<RpcBlock>, String> {
     let name = node.name.clone();
     let c = node.client().await?;
@@ -537,8 +577,8 @@ async fn follow_chain(
             let (script, extra) = b.transactions.first().map(|tx| coinbase_parts(&tx.payload)).unwrap_or_default();
             let is_chain = b.verbose_data.as_ref().map_or(false, |v| v.is_chain_block);
             let k = kind(&b);
-            if let Some((d, genesis)) = details.as_mut() {
-                d.add(&b, k, *genesis);
+            if let Some(d) = details.as_mut() {
+                d.add(&b, k);
             }
             let nonce = b.header.nonce;
             append(
@@ -694,8 +734,19 @@ async fn main() {
     let mut zst = State { cursor: zkas_cursor, seen: HashSet::new(), seen_order: VecDeque::new() };
     let mut parents = Parents::default();
     let mut recent: VecDeque<(u64, RpcHash)> = VecDeque::new();
-    let mut details = Details::default();
-    let genesis = o.genesis;
+    if let Some(h) = o.print {
+        // one block's details, from the ZKas node with --zkas, else from the reference node; for checking by hand
+        let (node, chain, genesis) = match o.zkas.as_mut() {
+            Some(z) => (z, ZKAS, o.zkas_genesis),
+            None => (&mut o.nodes[0], SEDRA, o.genesis),
+        };
+        let b = node.client().await.expect("connect").get_block(h, true).await.expect("getBlock");
+        let k = kind(&b);
+        println!("{}", Details { chain, genesis, file: "", blocks: VecDeque::new() }.details(&b, k));
+        return;
+    }
+    let mut details = Details::new(SEDRA, o.genesis, &o.out);
+    let mut zdetails = Details::new(ZKAS, o.zkas_genesis, &o.out);
     println!("monitoring {} nodes, reference {} ({}), output {}", o.nodes.len(), o.nodes[0].name, o.nodes[0].url, o.out.display());
     if let Some(z) = &o.zkas {
         println!("following ZKas node {} ({}) for shared Kaspa parents", z.name, z.url);
@@ -705,7 +756,7 @@ async fn main() {
         let out = o.out.clone();
         if let Some(Some((ref_daa, sink))) = polled.first().copied() {
             poll_network(&mut o, ref_daa).await;
-            let r = follow_chain(&mut o.nodes[0], &out, "blocks.csv", SEDRA, &mut st, &mut parents, sink, Some((&mut details, genesis))).await;
+            let r = follow_chain(&mut o.nodes[0], &out, "blocks.csv", SEDRA, &mut st, &mut parents, sink, Some(&mut details)).await;
             details.write(&out);
             match r {
                 Ok(chain) => {
@@ -728,7 +779,9 @@ async fn main() {
         }
         if let Some(z) = o.zkas.as_mut() {
             if let Some(zsink) = poll_zkas(z, &out).await {
-                match follow_chain(z, &out, "zkas_blocks.csv", ZKAS, &mut zst, &mut parents, zsink, None).await {
+                let r = follow_chain(z, &out, "zkas_blocks.csv", ZKAS, &mut zst, &mut parents, zsink, Some(&mut zdetails)).await;
+                zdetails.write(&out);
+                match r {
                     Ok(_) => {
                         if let Some(c) = zst.cursor {
                             fs::write(&zkas_cursor_file, c.to_string()).ok();
@@ -785,6 +838,19 @@ mod tests {
         assert_eq!(f[7], "/kaspad:1.0.1/kaspad:1.0.1/");
         assert!(!line.contains("203.0.113"));
         assert_ne!(peer_key("203.0.113.9".parse().unwrap(), b"a-different-salt"), f[6]);
+    }
+
+    #[test]
+    fn commitments_have_the_payload_form() {
+        let header = Header::from_precomputed_hash(Hash::from_bytes([7; 32]), vec![Hash::from_bytes([9; 32])]);
+        let sdm1 = commitment(SEDRA, TESTNET_GENESIS.hash, &header);
+        assert!(sdm1.starts_with("SDM1") && sdm1.len() == 47);
+        assert!(sdm1[4..].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        let zkm1 = commitment(ZKAS, Hash::from_str(ZKAS_TESTNET_GENESIS).unwrap(), &header);
+        assert!(zkm1.starts_with("ZKM1") && zkm1.len() == 68);
+        assert!(zkm1[4..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        // another genesis gives another commitment: a testnet commitment does not fit another network
+        assert_ne!(zkm1, commitment(ZKAS, TESTNET_GENESIS.hash, &header));
     }
 
     #[test]

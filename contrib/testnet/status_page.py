@@ -66,7 +66,10 @@ POOL_IDLE = 600  # no share at the testnet pool for this long: "no miner is mini
 OWN_WORKERS = ("operator", "actcheck", "testminer", "noaux", "diag")  # worker names of the operator's own test miners
 # (with or without a "b" suffix; --own-worker replaces them, --own adds addresses and scripts)
 KAS_EXPLORER = "https://explorer-tn10.kaspa.org/blocks/"  # Kaspa testnet-10 block explorer (public, not ours)
-BLOCKS_PAGE = "blocks.html"  # the block view: details of the Sedra blocks the "Blocks found" list shows
+BLOCKS_PAGE = "blocks.html"  # the block view: details of every row the "Blocks found" list shows, and a search
+HISTORY = "history"  # one JSON file per hour of rows with a Kaspa parent, for the block view's search
+HISTORY_HOURS = 24
+KAS_API = "https://api-tn10.kaspa.org/blocks/"  # the same block as JSON: ...?includeTransactions=true
 PERF_MAX_AGE = 2 * 3600  # a miner's newest hourly performance bucket older than this is not "now"
 KEEP_KEYS = 5000  # most distinct payout scripts, pool miners or peers the state keeps (digests only)
 STALE_SECONDS = 300
@@ -361,10 +364,23 @@ def count_shared(path, st):
                                   "sedra_hash": r["sedra_hash"], "zkas_hash": r["zkas_hash"]}
 
 
-def pool_parent_blocks(api, pid, since, timeout=3, max_pages=20):
+KAS_OVERLAP = 1800  # pool blocks this much older than the newest one known are read again (status: orphaned late)
+KAS_MAX_PAGES = 250  # pages of 100 per run at most: 3 h at the 2026-12-16 rate on a first run, about 26 after
+
+
+def pool_parent_blocks(api, pid, since, st=None, timeout=3, max_pages=KAS_MAX_PAGES):
     """Kaspa testnet-10 blocks the testnet pool found since `since`: [{"hash", "height", "t", "status"}], from the pool
-    API's block list of the parent pool (read only; no miner addresses are taken). None when the API does not answer."""
-    out = []
+    API's block list of the parent pool (read only; no miner addresses are taken). None when the API does not answer.
+
+    With a state `st` the blocks are kept there (st["kas_cache"]) and each run reads only the newest pages, back to
+    KAS_OVERLAP before the newest block it already had, so a status that changes late (orphaned) is still picked up.
+    Without it every run read at most 20 pages (2,000 entries, Sedra and ZKas aux entries included): on 2026-12-16 the
+    pool found 44,159 Kaspa blocks a day, so that covered about 23 minutes of the 3 h window, and the Kaspa counts and
+    the measured overlap line were too low."""
+    cache = st.setdefault("kas_cache", {}) if st is not None else {}
+    stop = since
+    if cache:
+        stop = max(since, max(b["t"] for b in cache.values()) - KAS_OVERLAP)
     try:
         for page in range(max_pages):
             url = f"{api.rstrip('/')}/api/pools/{pid}/blocks?page={page}&pageSize=100"
@@ -377,16 +393,18 @@ def pool_parent_blocks(api, pid, since, timeout=3, max_pages=20):
                 if b.get("poolId", pid) != pid or not b.get("hash"):  # the parent's list also holds the aux blocks
                     continue
                 t = int(dt.datetime.fromisoformat(b["created"].replace("Z", "+00:00")).timestamp())
-                if t < since:
+                if t < stop:
                     older = True
                     continue
-                out.append({"hash": b["hash"].lower(), "height": int(b.get("blockHeight") or 0), "t": t,
-                            "status": str(b.get("status") or "")})
+                cache[b["hash"].lower()] = {"hash": b["hash"].lower(), "height": int(b.get("blockHeight") or 0), "t": t,
+                                            "status": str(b.get("status") or "")}
             if older:
                 break
     except (OSError, ValueError, KeyError):
         return None
-    return out
+    for h in [h for h, b in cache.items() if b["t"] < since]:
+        del cache[h]
+    return sorted(cache.values(), key=lambda b: -b["t"])
 
 
 def pool_activity(api, pid, own, st, t_now, timeout=3, max_miners=50, own_addresses=frozenset()):
@@ -609,7 +627,97 @@ def found_blocks(sedra_rows, zkas_rows, kas_blocks, since, top=FOUND_TOP, per_ca
             show.append(g)
             shown.update(cats)
     return {"counts": {c: counts.get(c, 0) for c in FOUND_CATS}, "rows": show, "waiting": waiting,
-            "pairs": dict(pairs)}
+            "pairs": dict(pairs), "all": rows}
+
+
+def row_id(g):
+    """The anchor of a row in the block view: its Kaspa parent's first 8 bytes for merged work, else its block hash."""
+    if g.get("parent"):
+        return "p" + g["parent"]
+    b = g.get("sdr") or g.get("zkas") or g.get("kas") or {}
+    return "b" + b.get("hash", "")
+
+
+def record(g, det, zdet, own_digests=frozenset(), parents=False):
+    """One row of the block view, as the page and the hourly history files keep it: the Kaspa block (if the work was
+    one), the Sedra and ZKas blocks with the commitment their Kaspa parent's coinbase carries, exactly as it appears in
+    that payload as text (SDM1 + base64url, ZKM1 + hex), and the Sedra coinbase amounts (ours or not, never a script)."""
+    def coin(b, d):
+        if not b:
+            return None
+        out = {"hash": b["hash"], "daa": b["daa"], "kind": b["kind"]}
+        if b.get("red"):
+            out["red"] = True
+        if b.get("tag"):
+            out["tag"] = b["tag"]
+        if d:
+            if d.get("commitment"):
+                out["c"] = d["commitment"]
+            if parents:
+                out["parents"] = d.get("parents") or []
+        return out
+
+    sdr = coin(g["sdr"], det.get(g["sdr"]["hash"]) if g["sdr"] else None)
+    d = det.get(g["sdr"]["hash"]) if g["sdr"] else None
+    if sdr and d:
+        sdr["amounts"] = [[o.get("value", 0), (digest(o.get("script") or "") in own_digests) if own_digests else None]
+                          for o in d.get("coinbase_outputs") or []]
+    return {"id": row_id(g), "t": g["t"], "p": g.get("parent"),
+            "kas": dict(g["kas"]) if g["kas"] else None, "sdr": sdr,
+            "zkas": coin(g["zkas"], zdet.get(g["zkas"]["hash"]) if g["zkas"] else None)}
+
+
+def merge_record(old, new):
+    """A row seen again: newer facts win, but what an earlier run knew is kept (a Kaspa block or a commitment the
+    current inputs no longer reach)."""
+    out = dict(new)
+    for k in ("kas", "sdr", "zkas"):
+        if not new.get(k):
+            out[k] = old.get(k)
+        elif old.get(k) and "c" in old[k] and "c" not in new[k]:
+            out[k] = old[k] | new[k] | {"c": old[k]["c"]}
+    return out
+
+
+def write_history(out, rows, det, zdet, own_digests, t_now):
+    """history/YYYY-MM-DDTHH.json (UTC hour of the row) for every row with a Kaspa parent, merged into what earlier
+    runs wrote, and history/index.json with the hours and their row counts. Hours older than HISTORY_HOURS are
+    deleted. Static files only; the block view's search fetches the one hour it needs."""
+    hdir = os.path.join(out, HISTORY)
+    os.makedirs(hdir, exist_ok=True)
+    by_hour = {}
+    for g in rows:
+        if g.get("parent"):
+            hour = dt.datetime.fromtimestamp(g["t"], dt.timezone.utc).strftime("%Y-%m-%dT%H")
+            by_hour.setdefault(hour, []).append(record(g, det, zdet, own_digests))
+    for hour, recs in by_hour.items():
+        path = os.path.join(hdir, hour + ".json")
+        try:
+            with open(path) as f:
+                old = {r["id"]: r for r in json.load(f)}
+        except (OSError, ValueError, TypeError, KeyError):
+            old = {}
+        merged = dict(old)
+        for r in recs:
+            merged[r["id"]] = merge_record(old[r["id"]], r) if r["id"] in old else r
+        text = json.dumps(sorted(merged.values(), key=lambda r: -r["t"]), separators=(",", ":"))
+        if len(merged) != len(old) or any(merged[k] != old[k] for k in old):
+            write_atomic(path, text)
+    oldest = dt.datetime.fromtimestamp(t_now - HISTORY_HOURS * 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H")
+    index = []
+    for name in sorted(os.listdir(hdir), reverse=True):
+        hour = name[:-5]
+        if not name.endswith(".json") or name == "index.json":
+            continue
+        if hour < oldest:
+            os.remove(os.path.join(hdir, name))
+            continue
+        try:
+            with open(os.path.join(hdir, name)) as f:
+                index.append({"hour": hour, "rows": len(json.load(f))})
+        except (OSError, ValueError):
+            pass
+    write_atomic(os.path.join(hdir, "index.json"), json.dumps(index))
 
 
 def count_agreement(path, st, ignored=None):
@@ -896,16 +1004,21 @@ def build(a):
     found_since = max(t_now - FOUND_WINDOW, min((int(b["unix_time"]) for b in recent), default=t_now))
     kas_blocks = pool_now = None
     if a.pool_api and a.pool_id:
-        kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since)
+        kas_blocks = pool_parent_blocks(a.pool_api, a.pool_id, found_since, st)
         pool_now = pool_activity(a.pool_api, a.pool_id, a.own_worker, st, t_now, own_addresses=a.own_addresses)
     # the monitor's last readings of both chains: a pool Kaspa block newer than that waits for the next run (the pool
     # records a block after it has submitted the Sedra and ZKas blocks of the same share, so an older one is matched)
     seen = [max((int(b["unix_time"]) for b in rows), default=0) for rows in (recent, zrecent) if rows]
     found = found_blocks(recent, zrecent, kas_blocks, found_since, until=min(seen) if seen else None)
     details = load_details(os.path.join(a.monitor_dir, "recent_blocks.json"))
+    zdetails = load_details(os.path.join(a.monitor_dir, "zkas_recent_blocks.json"))
     for g in found["rows"]:
-        if g["sdr"]:
-            g["sdr"]["details"] = g["sdr"]["hash"] in details
+        g["id"] = row_id(g)
+    listed = [record(g, details, zdetails, a.own_script_digests, parents=True) for g in found["rows"]]
+    try:  # the history must never stop the status page
+        write_history(a.out, found["all"], details, zdetails, a.own_script_digests, t_now)
+    except (OSError, ValueError) as exc:
+        print(f"history: {exc!r}", file=sys.stderr)
     found_status = {
         "since": found_since,
         "kas_known": kas_blocks is not None,
@@ -913,7 +1026,7 @@ def build(a):
         "pairs": found["pairs"],
         "counts": found["counts"],
         "rows": [{"unix_time": g["t"], "parent_prefix": g["parent"], "coins": g["coins"], "label": g["label"],
-                  "filters": g["cats"], "newest": g["top"],
+                  "filters": g["cats"], "newest": g["top"], "id": g["id"],
                   "kas": g["kas"], "sdr": g["sdr"], "zkas": g["zkas"]} for g in found["rows"]],
     }
     shared_recent = tail_rows(os.path.join(a.monitor_dir, "shared_parents.csv"), 100_000)[-8:]
@@ -971,7 +1084,7 @@ def build(a):
 
     write_atomic(os.path.join(a.out, "status.json"), json.dumps(status, indent=1))
     write_atomic(os.path.join(a.out, "index.html"), render(status, a, phase_key, hash_series, ver))
-    write_atomic(os.path.join(a.out, BLOCKS_PAGE), blocks_page(status, details, ver, a.own_script_digests))
+    write_atomic(os.path.join(a.out, BLOCKS_PAGE), blocks_page(status, listed, ver))
     write_atomic(state_path, json.dumps(st))
     if a.publish:
         publish(a.out, a.publish)
@@ -1056,62 +1169,92 @@ times shown; the first outside one is the time it was first seen.</p>
 </section>"""
 
 
-def blocks_page(s, details, ver, own_digests=frozenset()):
-    """blocks.html: the details of the Sedra blocks the "Blocks found" list shows, from the monitor's getBlock calls on
-    the reference node: parents, coinbase outputs and, for a merged-mined block, the SDM1 commitment its Kaspa parent's
-    coinbase carries. One static page, rewritten every minute; it keeps no history. Payout scripts are not shown (only
-    whether one is ours, from --own): the chain has them, this page lists no addresses."""
+def record_html(r):
+    """One row of the block view as HTML. assets/blocks.js renders history rows the same way; keep the two alike."""
     e = html.escape
-    v = f"?v={ver}"
-    items = []
-    for r in s["blocks_found"]["rows"]:
-        b = r["sdr"]
-        d = details.get(b["hash"]) if b else None
-        if not d:
-            continue
-        def whose(o):
-            if not own_digests:
-                return ""
-            return " · ours" if digest(o.get("script") or "") in own_digests else " · not ours"
 
-        outs = "".join(f'<li>{o["value"] / 1e8:,.8f} SDR{whose(o)}</li>' for o in d.get("coinbase_outputs") or [])
-        parents = "".join(f'<li class="mono hash">{e(h)}</li>' for h in d.get("parents") or [])
-        if b["kind"] == "merged":
-            c = d.get("commitment") or ""
-            k = r["kas"]
-            if k:
-                kas = (f'<p>Kaspa parent: the Kaspa testnet-10 block <a class="mono hash" href="{KAS_EXPLORER}{e(k["hash"])}" '
-                       f'rel="noopener">{e(k["hash"])}</a>. Its coinbase payload carries the commitment below exactly once '
-                       f'(on the explorer: the coinbase transaction\'s payload, in hex).</p>')
-            else:
-                kas = (f'<p>Kaspa parent: a Kaspa testnet-10 header whose hash starts with <span class="mono">'
-                       f'{e(r["parent_prefix"] or "")}</span> (the block\'s nonce). It met this block\'s target but not '
-                       f'Kaspa\'s, so it is not a Kaspa block and no explorer has it: the header, its coinbase and the '
-                       f'Merkle branch travel inside this Sedra block, and every node checks them (SIP-0001 §4.4).</p>')
-            merged = (f'{kas}<p>SDM1 commitment (SIP-0001 §4.2, computed from this block\'s header):<br>'
-                      f'<span class="mono hash">{e(c)}</span><br><span class="muted small">hex: '
-                      f'<span class="mono hash">{e(c.encode().hex())}</span></span></p>')
-        else:
-            merged = "<p>Native block: mined directly on Sedra, without a Kaspa parent.</p>"
-        items.append(f"""<section class="panel" id="{e(b['hash'])}"><h2 class="mono hash">{e(b['hash'])}</h2>
-<p>DAA {b['daa']:,} · {utc_s(r['unix_time'])} · {'merged-mined' if b['kind'] == 'merged' else 'native'}{' · red' if b.get('red') else ''}{f" · tag {e(b['tag'])}" if b.get('tag') else ''}</p>
-{merged}
-<h3>Coinbase outputs (amounts)</h3><ul class="plain">{outs or '<li class="muted">none</li>'}</ul>
-<h3>Direct parents</h3><ul class="plain">{parents}</ul>
-</section>""")
-    body = "\n".join(items) or '<section class="panel"><p class="muted">No block details yet.</p></section>'
+    def full(h):
+        return f'<span class="mono hash">{e(h)}</span>'
+
+    def amounts(b):
+        if not b.get("amounts"):
+            return ""
+        whose = {True: " · ours", False: " · not ours", None: ""}
+        return ('<div class="small">coinbase: ' + ", ".join(f'{v / 1e8:,.8f} SDR{whose[o]}' for v, o in b["amounts"])
+                + "</div>")
+
+    parts = []
+    k = r["kas"]
+    if k:
+        extra = (f' · DAA {k["height"]:,}' if k.get("height") else "") + (f' · {e(k["status"])}' if k.get("status") else "")
+        parts.append(f'<h3>Kaspa testnet-10 block</h3><p>{full(k["hash"])}<br><a href="{KAS_EXPLORER}{e(k["hash"])}" '
+                     f'rel="noopener">explorer</a> · <a href="{KAS_API}{e(k["hash"])}?includeTransactions=true" '
+                     f'rel="noopener">API (JSON)</a>{extra}</p>')
+    elif r["p"]:
+        parts.append(f'<h3>Kaspa parent</h3><p>A Kaspa testnet-10 header whose hash starts with <span class="mono">'
+                     f'{e(r["p"])}</span>. It met the Sedra or ZKas target but not Kaspa\'s, so it is not a Kaspa block and '
+                     'no explorer has it: the header, its coinbase and the Merkle branch travel inside the Sedra or ZKas '
+                     'block, and every node of that chain checks them.</p>')
+    for key, name, tag_ in (("sdr", "Sedra testnet block", "SDM1"), ("zkas", "ZKas test block", "ZKM1")):
+        b = r[key]
+        if not b:
+            continue
+        kind = "merged-mined" if b["kind"] == "merged" else "native"
+        tg = f' · tag {e(b["tag"])}' if b.get("tag") else ""
+        line = (f'<h3>{name}</h3><p>{full(b["hash"])}<br>DAA {b["daa"]:,} · {kind}'
+                f'{" · red" if b.get("red") else ""}{tg}</p>')
+        if b.get("c"):
+            line += (f'<p>In the Kaspa coinbase payload (as text): <span class="mono hash commit">{e(b["c"])}</span><br>'
+                     f'<span class="muted small">the same in hex, as in the raw payload: <span class="mono hash">'
+                     f'{e(b["c"].encode().hex())}</span></span></p>')
+        elif b["kind"] == "merged":
+            line += f'<p class="muted small">{tag_} commitment: not known here (block older than the monitor\'s details).</p>'
+        line += amounts(b)
+        if b.get("parents"):
+            line += ('<details><summary class="small">direct parents</summary><ul class="plain">'
+                     + "".join(f"<li>{full(h)}</li>" for h in b["parents"]) + "</ul></details>")
+        parts.append(line)
+    parent = f' · Kaspa parent {e(r["p"])}…' if r["p"] else ""
+    return (f'<section class="panel block" id="{e(r["id"])}"><h2>{utc_s(r["t"])}{parent}</h2>'
+            f'{"".join(parts)}</section>')
+
+
+def blocks_page(s, records, ver):
+    """blocks.html: every row of the "Blocks found" list with what is needed to check it, a "How to check" guide and
+    a search over the last HISTORY_HOURS hours (assets/blocks.js and the hourly history files; without JavaScript the
+    listed rows only). Payout scripts are never shown, only whether one is ours (--own)."""
+    v = f"?v={ver}"
+    body = "\n".join(record_html(r) for r in records) or '<section class="panel"><p class="muted">No blocks yet.</p></section>'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Block details · Sedra testnet</title>
 <link rel="stylesheet" href="{ASSETS}/status.css{v}"></head><body><main>
 <section class="panel"><h1>Block details</h1>
-<p>The Sedra testnet blocks of the <a href="index.html#found">Blocks found</a> list, as the reference node returns them
-(getBlock), updated <b>{utc_s(s['generated'])}</b>. Older blocks drop off; nothing here is kept. To check a block
-yourself, run a node (<a href="index.html#join">join</a>) and ask it for the hash: your node checked the block's proof
-of work, and for a merged-mined block the Kaspa header, the coinbase commitment and the Merkle branch, before it accepted
-it. For a row with a Kaspa block, the commitment is also visible on the public Kaspa testnet-10 explorer.</p>
-<p class="small"><b>TEST NETWORK.</b> Testnet coins have no value.</p></section>
+<p>Every row of the <a href="index.html#found">Blocks found</a> list, updated <b>{utc_s(s['generated'])}</b>, and a search
+over the last {HISTORY_HOURS} hours. Sedra and ZKas blocks come from our nodes (getBlock); Kaspa blocks from the testnet
+pool. <b>TEST NETWORK:</b> testnet coins have no value.</p>
+<form id="find" class="find" hidden><label for="find-q">Find a block (Kaspa, Sedra or ZKas hash)</label>
+<input id="find-q" class="mono" size="66" maxlength="64" autocomplete="off" spellcheck="false">
+<select id="find-hour" aria-label="hour (UTC)"><option value="">any hour, newest first</option></select>
+<button type="submit">Find</button></form><div id="find-result" aria-live="polite"></div>
+<noscript><p class="muted small">The search needs JavaScript; the rows below need none.</p></noscript></section>
+<section class="panel" id="how"><h2>How to check a row</h2>
+<ol>
+<li>Open the Kaspa block: the <b>explorer</b> link, or the <b>API (JSON)</b> link
+(<code>{KAS_API}&lt;hash&gt;?includeTransactions=true</code>).</li>
+<li>Take the first transaction (the coinbase) and its <code>payload</code>, a hex string.</li>
+<li>Turn the hex into text, for example
+<code>python3 -c "import sys; print(bytes.fromhex(sys.argv[1]).decode('latin-1'))" &lt;payload&gt;</code>.</li>
+<li>In that text, find the strings shown here: <code>SDM1…</code> for the Sedra block and <code>ZKM1…</code> for the ZKas
+block, each exactly once. Or search the raw hex for the hex line shown under each.</li>
+</ol>
+<p class="small">Why that proves the link: each string is a hash of the Sedra or ZKas block's own header (without its
+nonce) and of its chain's first block, so it fits that one block only, and the block's nonce must be the first 8 bytes of
+the Kaspa block's hash (the "Kaspa parent" shown). Rows without a Kaspa block have no explorer page: there the Kaspa
+header was a share that met the Sedra or ZKas target only, and the proof travels inside the Sedra or ZKas block, where
+every node checks it (SIP-0001 §4.4). The ZKas chain is the pool's private test chain: no public explorer has it.</p>
+</section>
 {body}
-</main></body></html>
+</main><script src="{ASSETS}/blocks.js{v}" defer></script></body></html>
 """
 
 
@@ -1132,6 +1275,12 @@ def publish(out, target):
     files = [os.path.join(out, ASSETS), os.path.join(out, reports.DIR), os.path.join(out, "status.json"),
              os.path.join(out, BLOCKS_PAGE), os.path.join(out, "index.html")]
     subprocess.run(["rsync", "-rt", "--delay-updates", "--chmod=D755,F644", "--timeout=30", *files, target], check=True)
+    hist = os.path.join(out, HISTORY)
+    if os.path.isdir(hist):  # its own call: --delete removes hours older than a day there, and nothing else
+        r = subprocess.run(["rsync", "-rt", "--delete", "--delay-updates", "--chmod=D755,F644", "--timeout=30", hist,
+                            target])
+        if r.returncode:  # the page itself is out; a refused --delete (rrsync -no-del) must not fail the run
+            print(f"history not published: rsync exit {r.returncode}", file=sys.stderr)
 
 
 def write_atomic(path, text):
@@ -1225,9 +1374,8 @@ def found_panel(s, v):
             return '<span class="muted">-</span>'
         red = ' <span class="pill bad">red</span>' if b.get("red") else ""
         kind = "" if b["kind"] == "merged" else ' <span class="muted small">native</span>'
-        more = (f' · <a href="{BLOCKS_PAGE}#{e(b["hash"])}">details</a>' if b.get("details") else "")
         return (f'<span class="num">{what} {b["daa"]:,}</span>{kind}{red}'
-                f'<div class="muted small mono">{e(b["hash"][:16])}…{more}</div>')
+                f'<div class="muted small mono">{e(b["hash"][:16])}…</div>')
 
     def kas_cell(r):
         k = r["kas"]
@@ -1244,7 +1392,8 @@ def found_panel(s, v):
         f'<tr class="found-row{" rare" if len(r["coins"]) == 3 else ""}{"" if r["newest"] else " extra"}" '
         f'data-filters="{" ".join(r["filters"])}"><td>{utc_s(r["unix_time"])[11:]}</td>'
         f'<td class="found-what">{tri(r["coins"])}<span class="found-label">{e(r["label"])}</span>'
-        f'{" <span class=\"pill run\">all three</span>" if len(r["coins"]) == 3 else ""}</td>'
+        f'{" <span class=\"pill run\">all three</span>" if len(r["coins"]) == 3 else ""}'
+        f' <a class="small" href="{BLOCKS_PAGE}#{e(r["id"])}">details</a></td>'
         f'<td>{kas_cell(r)}</td><td>{block(r["sdr"], "DAA")}'
         f'{f"<div class=\"muted small\">{e(r['sdr']['tag'])}</div>" if r["sdr"] and r["sdr"]["tag"] else ""}</td>'
         f'<td>{block(r["zkas"], "DAA")}</td></tr>'

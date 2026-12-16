@@ -412,3 +412,9 @@ tr.rare .found-label { color: var(--gold); }
 
 /* full block hashes (Kaspa explorer links, block details) wrap instead of widening the table */
 .hash{word-break:break-all;overflow-wrap:anywhere}
+
+/* block view: search form and rows */
+.find{display:flex;flex-wrap:wrap;gap:.5em;align-items:center;margin:.5em 0}
+.find input{flex:1 1 30em;min-width:0}
+.block h3{margin:.8em 0 .2em}
+.commit{font-weight:600}
