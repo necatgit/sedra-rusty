@@ -977,15 +977,21 @@ def build(a):
         publish(a.out, a.publish)
 
 
-def copy_assets(out):
+def asset_published(name):
+    """Whether a file of status_assets/ goes to the web: not the examples, not an operator's backups (`status.css.bak-
+    <commit>`, left next to the installed files; until 2026-12-16 they were published too), not hidden files."""
+    return not (name.endswith(".example.json") or ".bak" in name or name.startswith(".") or name.endswith("~"))
+
+
+def copy_assets(out, src=None):
     """Copies status_assets/ next to this script into the output; returns a short content hash for the ?v= query, so
     browsers fetch a changed stylesheet at once."""
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), ASSETS)
+    src = src or os.path.join(os.path.dirname(os.path.abspath(__file__)), ASSETS)
     dst = os.path.join(out, ASSETS)
     os.makedirs(dst, exist_ok=True)
     h = hashlib.sha256()
     for name in sorted(os.listdir(src)):
-        if name.endswith(".example.json"):
+        if not asset_published(name) or not os.path.isfile(os.path.join(src, name)):
             continue
         p = os.path.join(src, name)
         with open(p, "rb") as f:

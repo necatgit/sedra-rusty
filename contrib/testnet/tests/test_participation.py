@@ -192,5 +192,22 @@ class BlockViewTest(unittest.TestCase):
         return path
 
 
+class AssetsTest(unittest.TestCase):
+    def test_backups_and_examples_are_not_published(self):
+        # 2026-12-16: the operator's backups next to the installed assets (status.css.bak-0adea9f, ...) were copied to
+        # the web directory and published
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = os.path.join(tmp, "src"), os.path.join(tmp, "out")
+            os.makedirs(src)
+            for name in ("status.css", "status.css.bak-0adea9f", "status.js.bak", "own.example.json", ".hidden"):
+                with open(os.path.join(src, name), "w") as f:
+                    f.write(name)
+            v1 = status_page.copy_assets(out, src)
+            self.assertEqual(os.listdir(os.path.join(out, status_page.ASSETS)), ["status.css"])
+            with open(os.path.join(src, "status.css.bak-ffffff"), "w") as f:
+                f.write("a new backup")
+            self.assertEqual(status_page.copy_assets(out, src), v1)  # a backup does not change the ?v= hash
+
+
 if __name__ == "__main__":
     unittest.main()
