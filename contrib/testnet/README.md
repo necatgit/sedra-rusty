@@ -53,6 +53,9 @@ home: monitor -> CSVs -> status_page.py (every minute) --rsync over SSH--> VPS: 
 - Operator criteria: `--criteria /etc/sedra-testnet/criteria.json` records criteria 4-7 (and may override 1-3 and 8,
   for example with the ban test's result) with a note and an `https://` evidence link; format in
   `status_assets/criteria.example.json` (an example, not real results).
+  Once the public report is out, a `"report"` entry (`summary`, `https://` `link`, optional `corrected`, `note`,
+  `badge`) turns step 5 green with that text and the report link, and the top badge into `badge` (default "Report
+  published · still running") while merged mining runs. No end date is shown: the testnet keeps running.
   The same file may list agreement rows the operator found to be monitor artifacts:
   `"ignore_agreement": [{"node": "seed2", "hash": "...", "daa_score": 605064, "note": "why"}]`. Only that exact
   (node, block) row is skipped by the page and the 12-hour reports (reports already written stay as they are);

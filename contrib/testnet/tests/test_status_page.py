@@ -40,6 +40,32 @@ class StatusPageTest(unittest.TestCase):
     def crit(self, status):
         return {c["n"]: c["status"] for c in status["criteria"]}
 
+    def test_published_report_closes_step_5_and_the_badge(self):
+        # 2026-12-18 (Nec 1a 2a 3a): the report is out, the testnet keeps running without an end date
+        fixtures.make(self.mon, "merged", step=50)
+        _, page = run_page(self.mon, self.www)
+        self.assertIn("after the run", page)
+        self.assertIn(">Merged mining active</div>", page)
+        crit = os.path.join(self.tmp.name, "criteria.json")
+        link = "https://github.com/necatgit/sedra-project/blob/main/research/0013-public-testnet-report.md"
+        with open(crit, "w", encoding="utf-8") as f:
+            json.dump({"7": {"status": "met", "note": "first outside participant"},
+                       "report": {"summary": "Passed, with criterion 7 met one day late", "link": link,
+                                  "corrected": "2026-12-16", "badge": "Report published · still running",
+                                  "note": "Sent to the Sedra team; waiting for their answer. The testnet keeps "
+                                          "running for the next release and the mainnet rehearsal."}}, f)
+        s, page = run_page(self.mon, self.www, "--criteria", crit)
+        self.assertEqual(s["phase"], "Report published · still running")
+        self.assertIn('<span class="dot"></span>Report published · still running</div>', page)
+        self.assertNotIn("after the run", page)
+        stepper = page[page.index('class="stepper"'):page.index("</section>", page.index('class="stepper"'))]
+        self.assertEqual(stepper.count('class="step done"'), 5)
+        self.assertIn(f'done. Passed, with criterion 7 met one day late (<a href="{link}">report</a>, corrected '
+                      "2026-12-16).", stepper)
+        self.assertIn("Sent to the Sedra team; waiting for their answer.", stepper)
+        self.assertNotIn("end date", page.lower())
+        self.assertEqual(self.crit(s)[7], "met")  # the report entry is not a criterion
+
     def test_header_uses_the_reference_not_the_first_row(self):
         # 2026-12-04: the tail of nodes.csv began with an old-go row, and the header showed old-go's frozen DAA
         # score with 0 DAA/s although seed1 and seed2 went on

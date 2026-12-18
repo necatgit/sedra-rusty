@@ -778,6 +778,22 @@ def load_criteria(path):
     return out
 
 
+def load_report(path):
+    """The public report, once it is out, from the same operator file: {"report": {"summary": "Passed, ...",
+    "link": "https://...", "corrected": "2026-12-16", "note": "Sent to ...", "badge": "Report published · still
+    running"}}. Empty while there is none: then step 5 says "after the run". Needs an https link."""
+    if not path:
+        return {}
+    try:
+        with open(path) as f:
+            r = json.load(f).get("report")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(r, dict) or not str(r.get("link", "")).startswith("https://") or not r.get("summary"):
+        return {}
+    return {k: str(r.get(k, ""))[:400] for k in ("summary", "link", "corrected", "note", "badge")}
+
+
 def criteria_status(s, st, a, manual):
     """Live status of the SIP-0003 criteria. 1, 2, 3 and 8 come from the monitor's data (the operator file may still
     override them, e.g. with the ban test's result), 4 to 7 from the operator file. 9 (proposed addition, ZKas in the
@@ -1072,6 +1088,10 @@ def build(a):
                                       for r in reversed(shared_recent)]},
     }
     status["criteria"] = criteria_status(status, st, a, load_criteria(a.criteria))
+    report = load_report(a.criteria)
+    status["public_report"] = report or None
+    if report and phase_key == "merged":  # the report is out and the testnet goes on (Nec 2026-12-18: no end date)
+        status["phase"] = report["badge"] or "Report published · still running"
     ver = copy_assets(a.out)
     latest = None
     try:  # a report problem must never stop the status page
@@ -1482,14 +1502,23 @@ def stepper(s):
         ("Public report", "criterion by criterion, with the evidence; only if it passes is a mainnet plan discussed",
          "after the run"),
     ]
+    rep = s.get("public_report")
+    if rep:  # the report is out: every step is done, step 5 says what it found and where it is
+        current = len(steps) + 1
     items = []
     for i, (name, what, when) in enumerate(steps, 1):
         cls = "done" if i < current or (i == 3 and act["reached"]) else "now" if i == current else "next"
         if i == 1 and not started:
             cls = "next"
+        what_html, when_html = html.escape(what), html.escape(when)
+        if i == 5 and rep:
+            corrected = f", corrected {html.escape(rep['corrected'])}" if rep["corrected"] else ""
+            what_html = (f'done. {html.escape(rep["summary"])} (<a href="{html.escape(rep["link"])}">report</a>'
+                         f'{corrected}).')
+            when_html = html.escape(rep["note"]) or "published"
         items.append(f'<li class="step {cls}"{" aria-current=\"step\"" if cls == "now" else ""}>'
                      f'<span class="step-n">{i}</span><div><b>{html.escape(name)}</b>'
-                     f'<div class="step-what">{html.escape(what)}</div><div class="step-when">{html.escape(when)}</div>'
+                     f'<div class="step-what">{what_html}</div><div class="step-when">{when_html}</div>'
                      f'</div></li>')
     return f'<section class="stepper" aria-label="Phases of the testnet"><ol>{"".join(items)}</ol></section>'
 

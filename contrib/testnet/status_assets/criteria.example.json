@@ -2,5 +2,6 @@
   "4": {"status": "open", "note": "fresh node sync starts after the first pruning point above the activation (about day 7)"},
   "5": {"status": "running", "note": "first KAS and SDR testnet payouts sent; per-miner addresses checked with two miners", "link": "https://github.com/necatgit/sedra-project/issues/13"},
   "6": {"status": "met", "note": "sedrawallet send and receive on the public testnet", "link": "https://github.com/necatgit/sedra-project/issues/13"},
-  "7": {"status": "open", "note": "waiting for a report from outside the project"}
+  "7": {"status": "open", "note": "waiting for a report from outside the project"},
+  "report": {"summary": "Passed, with criterion 7 met one day late", "link": "https://github.com/necatgit/sedra-project/blob/main/research/0013-public-testnet-report.md", "corrected": "2026-12-16", "note": "Sent to the Sedra team; waiting for their answer. The testnet keeps running for the next release and the mainnet rehearsal.", "badge": "Report published · still running"}
 }
