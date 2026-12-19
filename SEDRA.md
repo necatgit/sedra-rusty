@@ -8,7 +8,8 @@ moves Sedra to the Rust codebase. It is part of the
 
 **Status: release 0.1.1 (2026-11-14), the same consensus rules as sedrad v2.0.0. Merged mining is not part of it.**
 Testnet release 0.2.0-testnet.1 (branch `release-0.2.0-testnet.1`, for the public testnet only; see "Public testnet
-kit" below).
+kit" below). Mainnet release 0.2.0 in preparation (branch `release-0.2.0`, activation score not set yet; see "Mainnet
+release 0.2.0" below).
 
 ## Branches
 
@@ -221,6 +222,20 @@ both signed mainnet releases are ancestors; tag `sedra-v0.2.0-testnet.1`, never 
   the real pipeline: a merged-mined block one DAA below the activation fails, at it passes; an `SDM1` coinbase one
   below the ban start passes, at it fails), `testnet_release_refuses_mainnet`, `testnet_releases_are_recognised`.
 
+**Mainnet release 0.2.0** (#31; branch `release-0.2.0`, cut 2026-12-19 from `release-0.2.0-testnet.1` with `dev`
+(`df74fb6d`, `--version`/`--help` exit 0) and `testnet-kit` (kit and status-page fixes from the testnet, all under
+`contrib/testnet/`) merged in; not tagged yet):
+
+- `MAINNET_PARAMS.aux_pow_activation` comes from ONE constant, `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` in
+  `consensus/core/src/config/params.rs`. It is a **placeholder (`None` = `never`)** until the activation date is agreed
+  with the Sedra team; the doc comment there and sedra-project `release/v0.2.0-checklist.md` say how the score is
+  computed from the date. The self-parent ban starts at score - 172,800 (2 x finality depth 86,400). Testnet keeps
+  345,600; devnet and simnet stay `never`.
+- `sedra_release()` = `0.2.0`, so the binary runs on mainnet (no `-testnet` refusal).
+- Tests: `sedra_mainnet_release_activation_test` (mainnet takes its activation only from the constant; with a score set,
+  both boundaries and the ban start at score - 172,800), and the release gate `sedra_mainnet_release_gate` (ignored in
+  the normal suite; run with `--ignored` before tagging, it fails while the score is the placeholder).
+
 **Dry run 2026-11-20** (sedra-dev, loopback only, `--aux-pow-activation-override=4000`): two Sedra testnet nodes, an
 unmodified Go sedrad v2.0.0 `--testnet`, a private Kaspa testnet-10 chain (upstream kaspad 2.1.0) as the parent,
 Miningcore through SSH tunnels and a stratum CPU miner. The first merged-mined block came at DAA 4000 exactly; the
@@ -240,7 +255,7 @@ ban runs from genesis). Evidence in the project repository, `research/archive/20
 ## Releases
 
 `sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (`0.1.1` on `main`
-and `dev`; `0.2.0-testnet.1` on the testnet release branch). `kaspad --version`
+and `dev`; `0.2.0-testnet.1` on the testnet release branch; `0.2.0` on `release-0.2.0`). `kaspad --version`
 and the startup log show it with the upstream base and the commit, e.g. `0.1.0 (rusty-kaspa v1.0.1, commit
 9cb74efc1234)`. The P2P user agent stays the upstream `kaspad:1.0.1`, so the handshake with the Go nodes is unchanged.
 

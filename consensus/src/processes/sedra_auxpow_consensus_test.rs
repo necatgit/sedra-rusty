@@ -136,9 +136,50 @@ fn sedra_auxpow_ban_window_test() {
     assert_eq!(p.coinbase_commitment_ban_activation(), ForkActivation::new(8 * finality));
     p.aux_pow_activation = ForkActivation::new(finality);
     assert_eq!(p.coinbase_commitment_ban_activation(), ForkActivation::always(), "saturates at always");
-    for params in [crate::params::MAINNET_PARAMS, SIMNET_PARAMS, crate::params::DEVNET_PARAMS] {
-        assert_eq!(params.aux_pow_activation, ForkActivation::never(), "not scheduled outside the testnet");
+    for params in [SIMNET_PARAMS, crate::params::DEVNET_PARAMS] {
+        assert_eq!(params.aux_pow_activation, ForkActivation::never(), "not scheduled on simnet and devnet");
     }
+    // mainnet: only through the one mainnet constant (sedra_mainnet_release_activation_test)
+    assert_eq!(crate::params::MAINNET_PARAMS.aux_pow_activation, kaspa_consensus_core::config::params::mainnet_aux_pow_activation());
+}
+
+/// SEDRA (#31): the mainnet activation comes only from `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE`, and the self-parent ban
+/// starts exactly 172,800 DAA (2 x finality depth) earlier. While the constant is unset, mainnet keeps the 0.1.1 rules.
+#[test]
+fn sedra_mainnet_release_activation_test() {
+    use kaspa_consensus_core::config::params::MAINNET_AUX_POW_ACTIVATION_DAA_SCORE;
+    let p = crate::params::MAINNET_PARAMS;
+    assert_eq!(p.finality_depth().upper_bound(), 86_400);
+    match MAINNET_AUX_POW_ACTIVATION_DAA_SCORE {
+        None => {
+            assert_eq!(p.aux_pow_activation, ForkActivation::never());
+            assert_eq!(p.coinbase_commitment_ban_activation(), ForkActivation::never());
+        }
+        Some(score) => {
+            // after every rule mainnet already ran (the v2.0.0 difficulty reset window) and far from the saturation
+            assert!(score > p.difficulty_reset_activation_daa_score + p.difficulty_reset_window_blocks + 172_800, "{score}");
+            assert_eq!(p.aux_pow_activation, ForkActivation::new(score));
+            let ban = p.coinbase_commitment_ban_activation();
+            assert_eq!(ban, ForkActivation::new(score - 172_800));
+            assert!(!p.aux_pow_activation.is_active(score - 1) && p.aux_pow_activation.is_active(score));
+            assert!(!ban.is_active(score - 172_801) && ban.is_active(score - 172_800));
+        }
+    }
+}
+
+/// SEDRA (#31): RELEASE GATE, run before a mainnet release is tagged (sedra-project `release/v0.2.0-checklist.md`):
+/// `cargo test --release -p kaspa-consensus sedra_mainnet_release_gate -- --ignored`. It fails while the mainnet
+/// activation score is the placeholder, so a mainnet release cannot go out without it. Ignored in the normal suite,
+/// which must stay green on `dev` and on the release branch before the date is agreed.
+#[test]
+#[ignore = "release gate: fails until MAINNET_AUX_POW_ACTIVATION_DAA_SCORE is set"]
+fn sedra_mainnet_release_gate() {
+    use kaspa_consensus_core::config::params::MAINNET_AUX_POW_ACTIVATION_DAA_SCORE;
+    assert!(
+        MAINNET_AUX_POW_ACTIVATION_DAA_SCORE.is_some(),
+        "MAINNET_AUX_POW_ACTIVATION_DAA_SCORE is still the placeholder: set it from the agreed date before tagging"
+    );
+    assert!(!kaspa_core::kaspad_env::is_testnet_release(), "a mainnet release must not carry a -testnet version");
 }
 
 /// SEDRA (#13): the activation written into the testnet release (SIP-0003; sedra-project testnet/RUNBOOK.md 3.1).
@@ -152,8 +193,7 @@ fn sedra_auxpow_testnet_release_activation_test() {
     assert!(!p.aux_pow_activation.is_active(345_599) && p.aux_pow_activation.is_active(345_600));
     let ban = p.coinbase_commitment_ban_activation();
     assert!(!ban.is_active(172_799) && ban.is_active(172_800));
-    // mainnet keeps the rules of the mainnet releases
-    assert_eq!(crate::params::MAINNET_PARAMS.coinbase_commitment_ban_activation(), ForkActivation::never());
+    // mainnet: sedra_mainnet_release_activation_test
 }
 
 /// SEDRA (#13): the activation boundary through the real pipeline, at the exact DAA score of the block (activation one

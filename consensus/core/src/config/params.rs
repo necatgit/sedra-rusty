@@ -594,7 +594,8 @@ pub const MAINNET_PARAMS: Params = Params {
     crescendo: CRESCENDO,
     // Roughly 2025-05-05 1500 UTC
     crescendo_activation: ForkActivation::never(), // Sedra runs the pre-Crescendo (kaspad Go v0.12.15) rules
-    aux_pow_activation: ForkActivation::never(), // SEDRA (M10): merged mining not scheduled
+    // SEDRA (#31, mainnet release 0.2.0): from `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` below (never while it is unset)
+    aux_pow_activation: mainnet_aux_pow_activation(),
     // SEDRA v2.0.0 relaunch rules, exactly as in sedrad v2.0.0 params.go
     difficulty_reset_activation_daa_score: 53_625_512,
     difficulty_reset_window_blocks: 2641,
@@ -665,6 +666,29 @@ pub const TESTNET_PARAMS: Params = Params {
 
 /// SEDRA (#13): merged-mining activation of the public testnet release (see `TESTNET_PARAMS`).
 pub const TESTNET_AUX_POW_ACTIVATION_DAA_SCORE: u64 = 345_600;
+
+/// SEDRA (#31, SIP-0001): THE MAINNET MERGED-MINING ACTIVATION DAA SCORE. ********** PLACEHOLDER **********
+///
+/// `None` = not set: merged mining stays `never` on mainnet and this build behaves like 0.1.1 there. It is set ONLY
+/// after the activation date has been agreed with the Sedra team, in the release commit, and nowhere else (the
+/// self-parent ban follows from it: `Params::coinbase_commitment_ban_activation`, activation - 172,800 on mainnet).
+/// While it is `None` the release gate `sedra_mainnet_release_gate` fails, so a mainnet release cannot be tagged
+/// without it (sedra-project `release/v0.2.0-checklist.md`).
+///
+/// How the score is computed from the agreed date (checklist, "Activation score"):
+/// `score = D0 + rate * (T_activation - T0)`, where `D0` is the virtual DAA score of an upgraded, synced mainnet node
+/// read at the UTC time `T0` (`sedractl -a GetBlockDagInfo`), `rate` is the measured DAA rate between two block headers
+/// at least two days apart, e.g. the pruning point and the tip (about 1.0 per second), and `T_activation` is the agreed date and time (UTC). Round to a whole 1,000. Then check:
+/// the ban start (score - 172,800) lies at least 15 days after the announcement, and score > the current score.
+pub const MAINNET_AUX_POW_ACTIVATION_DAA_SCORE: Option<u64> = None;
+
+/// SEDRA (#31): `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` as a fork activation (`never` while it is unset).
+pub const fn mainnet_aux_pow_activation() -> ForkActivation {
+    match MAINNET_AUX_POW_ACTIVATION_DAA_SCORE {
+        Some(daa_score) => ForkActivation::new(daa_score),
+        None => ForkActivation::never(),
+    }
+}
 
 pub const SIMNET_PARAMS: Params = Params {
     dns_seeders: &[],
