@@ -13,6 +13,8 @@ license = "ISC"
 kaspa-addresses = { path = "../../../crypto/addresses" }
 kaspa-consensus-core = { path = "../../../consensus/core" }
 kaspa-grpc-client = { path = "../../../rpc/grpc/client" }
+kaspa-hashes = { path = "../../../crypto/hashes" }
+kaspa-utils = { path = "../../../utils" }
 kaspa-rpc-core = { path = "../../../rpc/core" }
 kaspa-pow = { path = "../../../consensus/pow" }
 serde_json = "1"

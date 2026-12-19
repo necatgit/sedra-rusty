@@ -1,0 +1,25 @@
+[Unit]
+Description=Testnet pool wallet daemon (Kaspa testnet-10, test keys only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sedratn
+Group=sedratn
+EnvironmentFile=/data/testnet/pool/secrets/pool.env
+# No -p since 2026-12-15: the Go wallet daemon ignores it (server.Start gets no password), and a password on the
+# command line is readable in the process list. The password is still needed by send/create commands, not by the daemon.
+ExecStart=/data/testnet/bin/kaspawallet start-daemon --testnet -f /data/testnet/pool/wallets/kas-keys.json -s KASPA_TN10_HOST:16210 -l 127.0.0.1:8082
+Restart=always
+RestartSec=30
+Nice=10
+# 2G since 2026-12-15 (was 512M: too small once the pool wallet held ~300,000 coinbase outputs, 2026-12-14)
+MemoryMax=2G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/data/testnet/pool/wallets /data/testnet/home
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

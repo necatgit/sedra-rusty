@@ -1,0 +1,24 @@
+[Unit]
+Description=Testnet pool wallet daemon (Sedra testnet, test keys only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sedratn
+Group=sedratn
+EnvironmentFile=/data/testnet/pool/secrets/pool.env
+# No -p since 2026-12-15: the Go wallet daemon ignores it (server.Start gets no password), and a password on the
+# command line is readable in the process list. The password is still needed by send/create commands, not by the daemon.
+ExecStart=/data/testnet/bin/sedrawallet start-daemon --testnet -f /data/testnet/pool/wallets/sdr-keys.json -s 127.0.0.1:22210 -l 127.0.0.1:8182
+Restart=always
+RestartSec=30
+Nice=10
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/data/testnet/pool/wallets /data/testnet/home
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
