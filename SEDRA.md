@@ -80,6 +80,33 @@ Dependency updates from `cargo audit` (28 → 10 advisories, none of the remaini
 as run with UPnP disabled) were merged together with the hardening changes on 2026-11-06 (full test run: 517 passed,
 0 failed, 25 ignored).
 
+**Security back-ports from rusty-kaspa v2.3.0 (on `release-0.2.0` and `dev`, 2026-12-21):** upstream's security fix branch
+(after `68cf8a51`, 19 commits) was reviewed commit by commit for this v1.0.1 base. Each change is marked `SEDRA
+(security back-port, upstream …)` in the code; a regression test is named where the old code fails it. All eleven
+apply to `dev` as well (same v1.0.1 base and protocol v5 flows); the only difference is that `dev` has no
+merged-mining block-level rule, so the proof validation keeps `calc_block_level_check_pow` there.
+
+| Fix | Upstream commit | Taken | Regression test |
+|---|---|---|---|
+| headers-proof IBD: a node whose sink kept advancing since its finality point refuses a headers proof (spam guard; adapted to the v5 flow) | `13f33d26` | adapted | none (needs a P2P harness) |
+| `ScriptPublicKey` JSON: a wrong value type is an error, not a panic (wRPC request could stop the node) | `bdd83852` | yes | `sedra_spk_serde_malformed_values_are_errors` |
+| Pruning proof: ORIGIN as a parent refused (proof, trusted headers); parents must have less blue work than the child on import | `6a2253b0` | yes | `sedra_proof_header_scores_and_origin_parent` (ORIGIN part) |
+| UTXO set import only for the pruning point the consensus validated (consensus side; our v5 flow already passed the validated point) | `3766a3b3` | consensus part (no SMT) | `sedra_utxo_import_bound_to_pruning_point_test` |
+| RPC acceptance data: an RPC error instead of a panic | `7cc18649` | yes | none (needs an RPC test node) |
+| Proof and trusted blue/DAA scores at or above `u64::MAX / 2` refused (overflow guard) | `07ea553d` | yes | `sedra_proof_header_scores_and_origin_parent` |
+| UTXO inquirer: no index-zero underflow in the accepting-DAA-score search | `f9c02eeb` | yes | none (upstream has none; one-line `checked_sub`) |
+| Missing GHOSTDAG data (a header kept only for a higher proof level): `MissingData` instead of a panic in `get_hashes_between`, `get_antipast_from_pov`, `estimate_network_hashes_per_second` | `f5e02a22`, `67ef6a0c` (part) | adapted | `sedra_missing_ghostdag_data_is_an_error_test` |
+| Trusted GHOSTDAG data: a selected parent must have less blue work (no selected-parent cycle) | `5144b82f` | yes | `sedra_trusted_selected_parent_must_have_less_blue_work` |
+| Proof headers: parentless non-genesis headers and more than `max_block_parents` parents refused; known parents must be an antichain (validation and import) | `91bae3d0` | yes | `sedra_proof_parents_must_be_an_antichain` |
+| Antichain check during the GHOSTDAG merge-set traversal instead of pairwise | `24047cb1` | not taken | performance rewrite (16 files); our pairwise check is bounded by the parent cap above |
+| v0 output covenants ignored in P2P/RPC decoding | `3e99f00d` | not needed | no covenants in v1.0.1 |
+| Stale SMT importer writes across sync attempts | `87f44c46` | not needed | no SMT state in v1.0.1 |
+| Pruning proof bounded by decoded header memory | `21162371` | not taken | v10 chunked-proof flow; v5 sends the proof as one message |
+| P2P messages with excessive estimated Rust allocations refused | `e91e94dd` | not taken | 1,167-line codec rewrite on the v10 flows; the 1 GB message limit stays a known residual risk (see "lowering the overall P2P message limit" above); follow-up |
+| Stack-entry truthiness cached (txscript) | `ff088237` | not taken | v2 allows stack elements up to 1,000,000 bytes; v1.0.1 caps them at 520, so the repeated check stays cheap |
+| P2P reject messages without retry | `69a1a6f8` | not needed | our `Router::enqueue` uses `try_send` and never waits |
+| Test fix for an earlier regression | `ebbdb381` | not needed | test-only, for a test we do not have |
+
 From the back-port list (#29), the must-fix and should items were merged first. The optional back-ports below were
 merged after the seven-day run (M9), so that the run measured one version (tested on their branch: full suite 518
 passed, 0 failed):

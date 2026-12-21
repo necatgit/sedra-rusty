@@ -126,7 +126,8 @@ impl VirtualStateProcessor {
                     break hash;
                 }
                 cmp::Ordering::Greater => {
-                    high_index = mid - 1;
+                    // SEDRA (security back-port, upstream f9c02eeb): no underflow at index 0
+                    high_index = mid.checked_sub(1).ok_or(UtxoInquirerError::NoTxAtScore)?;
                 }
                 cmp::Ordering::Less => {
                     low_index = mid + 1;

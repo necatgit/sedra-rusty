@@ -893,8 +893,15 @@ impl ConsensusApi for Consensus {
         assert!(max_blocks as u64 > self.config.mergeset_size_limit().upper_bound());
         self.validate_block_exists(low)?;
         self.validate_block_exists(high)?;
+        // SEDRA (security back-port, upstream 67ef6a0c, part): antipast_hashes_between reads GHOSTDAG data of low and
+        // high; a header kept only for a higher pruning proof level has none.
+        for hash in [low, high] {
+            if !self.ghostdag_store.has(hash).unwrap() {
+                return Err(ConsensusError::MissingData(hash));
+            }
+        }
 
-        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks)))
+        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks))?)
     }
 
     fn get_header(&self, hash: Hash) -> ConsensusResult<Arc<Header>> {
@@ -909,6 +916,11 @@ impl ConsensusApi for Consensus {
         let _guard = self.pruning_lock.blocking_read();
         self.validate_block_exists(hash)?;
         self.validate_block_exists(context)?;
+        // SEDRA (security back-port, upstream 67ef6a0c, part): the traversal walks level-0 relations from `context`,
+        // which a header kept only for a higher pruning proof level does not have (it has no GHOSTDAG data either)
+        if !self.ghostdag_store.has(context).unwrap() {
+            return Err(ConsensusError::MissingData(context));
+        }
         Ok(self.services.dag_traversal_manager.antipast(hash, std::iter::once(context), max_traversal_allowed)?)
     }
 
@@ -1108,7 +1120,9 @@ impl ConsensusApi for Consensus {
         match start_hash {
             Some(hash) => {
                 self.validate_block_exists(hash)?;
-                let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
+                // SEDRA (security back-port, upstream 67ef6a0c, part): no GHOSTDAG data (a header kept only for a higher
+                // pruning proof level) is an error, not a panic; the hash comes from an RPC caller
+                let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap_option().ok_or(ConsensusError::MissingData(hash))?;
                 // The selected parent header is used within to check for sampling activation, so we verify its existence first
                 if !self.headers_store.has(ghostdag_data.selected_parent).unwrap() {
                     return Err(ConsensusError::DifficultyError(DifficultyError::InsufficientWindowData(0)));
@@ -1147,6 +1161,37 @@ fn block_count_estimate(headers_selected_tip_score: u64, virtual_score: u64, ret
 #[cfg(test)]
 mod sedra_backport_tests {
     use super::block_count_estimate;
+    use crate::{config::ConfigBuilder, consensus::test_consensus::TestConsensus};
+    use kaspa_consensus_core::{api::ConsensusApi, config::params::DEVNET_PARAMS, errors::consensus::ConsensusError};
+    use kaspa_hashes::Hash;
+    use rocksdb::WriteBatch;
+
+    /// SEDRA (security back-ports, upstream f5e02a22 and 67ef6a0c): a block whose header exists but whose GHOSTDAG data
+    /// does not (as for a header kept only for a higher pruning proof level) gives MissingData through the RPC-facing
+    /// calls instead of a panic that would stop the node
+    #[tokio::test]
+    async fn sedra_missing_ghostdag_data_is_an_error_test() {
+        let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().build();
+        let consensus = TestConsensus::new(&config);
+        let wait_handles = consensus.init();
+        let genesis = config.params.genesis.hash;
+        let (b1, b2, b3) = (Hash::from_u64_word(1), Hash::from_u64_word(2), Hash::from_u64_word(3));
+        consensus.add_utxo_valid_block_with_parents(b1, vec![genesis], vec![]).await.unwrap();
+        consensus.add_utxo_valid_block_with_parents(b2, vec![b1], vec![]).await.unwrap();
+        consensus.add_utxo_valid_block_with_parents(b3, vec![b2], vec![]).await.unwrap();
+        {
+            let mut batch = WriteBatch::default();
+            consensus.ghostdag_store.delete_batch(&mut batch, b1).unwrap();
+            consensus.db.write(batch).unwrap();
+        }
+        let max_blocks = config.mergeset_size_limit().upper_bound() as usize + 1;
+        assert!(matches!(consensus.get_hashes_between(b1, b3, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.get_hashes_between(b2, b1, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.get_antipast_from_pov(genesis, b1, Some(10)), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.estimate_network_hashes_per_second(Some(b1), 10), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(consensus.get_hashes_between(b2, b3, max_blocks).is_ok());
+        consensus.shutdown(wait_handles);
+    }
 
     #[test]
     fn block_count_estimate_does_not_underflow_during_ibd_test() {
