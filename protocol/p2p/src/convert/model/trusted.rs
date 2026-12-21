@@ -7,7 +7,7 @@ use kaspa_consensus_core::{
     block::Block,
     blockhash::ORIGIN,
     trusted::{TrustedBlock, TrustedGhostdagData, TrustedHeader},
-    BlockHashMap, BlockHashSet, HashMapCustomHasher,
+    BlockHashMap, HashMapCustomHasher,
 };
 
 use crate::common::ProtocolError;
@@ -29,7 +29,9 @@ impl TrustedDataPackage {
     /// the pruning point
     pub fn build_trusted_subdag(self, entries: Vec<TrustedDataEntry>) -> Result<Vec<TrustedBlock>, ProtocolError> {
         let mut blocks = Vec::with_capacity(entries.len());
-        let mut set = BlockHashSet::new();
+        // SEDRA (security back-port, upstream 5144b82f): keep each block's blue work so that the selected-parent
+        // links can be checked to strictly decrease in blue work (a cycle would otherwise reach GHOSTDAG)
+        let mut blue_work_by_hash = BlockHashMap::new();
         let mut map = BlockHashMap::new();
 
         for th in self.ghostdag_window.iter() {
@@ -42,8 +44,9 @@ impl TrustedDataPackage {
 
         for entry in entries {
             let block = entry.block;
-            if set.insert(block.hash()) {
+            if !blue_work_by_hash.contains_key(&block.hash()) {
                 if let Some(ghostdag) = map.get(&block.hash()) {
+                    blue_work_by_hash.insert(block.hash(), ghostdag.blue_work);
                     blocks.push(TrustedBlock::new(block, ghostdag.clone()));
                 } else {
                     return Err(ProtocolError::Other("missing ghostdag data for some trusted entries"));
@@ -52,7 +55,8 @@ impl TrustedDataPackage {
         }
 
         for th in self.daa_window.iter() {
-            if set.insert(th.header.hash) {
+            if !blue_work_by_hash.contains_key(&th.header.hash) {
+                blue_work_by_hash.insert(th.header.hash, th.ghostdag.blue_work);
                 blocks.push(TrustedBlock::new(Block::from_header_arc(th.header.clone()), th.ghostdag.clone()));
             }
         }
@@ -60,10 +64,15 @@ impl TrustedDataPackage {
         // Prune all missing ghostdag mergeset blocks. If due to this prune data becomes insufficient, future
         // IBD blocks will not validate correctly which will lead to a rule error and peer disconnection
         for tb in blocks.iter_mut() {
-            tb.ghostdag.mergeset_blues.retain(|h| set.contains(h));
-            tb.ghostdag.mergeset_reds.retain(|h| set.contains(h));
-            tb.ghostdag.blues_anticone_sizes.retain(|k, _| set.contains(k));
-            if !set.contains(&tb.ghostdag.selected_parent) {
+            tb.ghostdag.mergeset_blues.retain(|h| blue_work_by_hash.contains_key(h));
+            tb.ghostdag.mergeset_reds.retain(|h| blue_work_by_hash.contains_key(h));
+            tb.ghostdag.blues_anticone_sizes.retain(|k, _| blue_work_by_hash.contains_key(k));
+            if let Some(parent_blue_work) = blue_work_by_hash.get(&tb.ghostdag.selected_parent) {
+                // A selected-parent chain must strictly decrease in blue work.
+                if *parent_blue_work >= tb.ghostdag.blue_work {
+                    return Err(ProtocolError::Other("trusted GHOSTDAG selected parent does not have lower blue work"));
+                }
+            } else {
                 tb.ghostdag.selected_parent = ORIGIN;
             }
         }
@@ -90,5 +99,46 @@ pub struct TrustedDataEntry {
 impl TrustedDataEntry {
     pub fn new(block: Block, daa_window_indices: Vec<u64>, ghostdag_window_indices: Vec<u64>) -> Self {
         Self { block, daa_window_indices, ghostdag_window_indices }
+    }
+}
+
+/// SEDRA (security back-port, upstream 5144b82f)
+#[cfg(test)]
+mod sedra_trusted_cycle_tests {
+    use super::*;
+    use kaspa_consensus_core::{header::Header, trusted::ExternalGhostdagData, BlueWorkType};
+    use kaspa_hashes::Hash;
+
+    fn entry(hash: Hash) -> TrustedDataEntry {
+        TrustedDataEntry {
+            block: Block::from_header(Header::from_precomputed_hash(hash, vec![])),
+            daa_window_indices: vec![],
+            ghostdag_window_indices: vec![],
+        }
+    }
+
+    fn gd(hash: Hash, selected_parent: Hash, blue_work: u64) -> TrustedGhostdagData {
+        TrustedGhostdagData::new(
+            hash,
+            ExternalGhostdagData {
+                blue_score: blue_work,
+                blue_work: BlueWorkType::from_u64(blue_work),
+                selected_parent,
+                mergeset_blues: vec![],
+                mergeset_reds: vec![],
+                blues_anticone_sizes: Default::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn sedra_trusted_selected_parent_must_have_less_blue_work() {
+        let (a, b) = (Hash::from_u64_word(1), Hash::from_u64_word(2));
+        // a <- b, blue work rising along the chain: accepted
+        let ok = TrustedDataPackage::new(vec![], vec![gd(a, ORIGIN, 10), gd(b, a, 20)]).build_trusted_subdag(vec![entry(a), entry(b)]);
+        assert!(ok.is_ok());
+        // a and b name each other as selected parent: a cycle, refused
+        let cycle = TrustedDataPackage::new(vec![], vec![gd(a, b, 10), gd(b, a, 10)]).build_trusted_subdag(vec![entry(a), entry(b)]);
+        assert!(cycle.is_err());
     }
 }

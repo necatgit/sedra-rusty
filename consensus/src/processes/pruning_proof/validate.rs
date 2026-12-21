@@ -176,6 +176,13 @@ impl PruningProofManager {
             return Err(PruningImportError::PruningProofNotEnoughHeaders);
         }
 
+        // SEDRA (security back-ports, upstream 07ea553d and 6a2253b0): scores far beyond any real chain, and ORIGIN (a
+        // virtual hash) as a parent, are rejected before anything is stored
+        for header in proof.iter().flatten() {
+            super::validate_header_scores(header)?;
+            super::check_no_origin_parent(header)?;
+        }
+
         // [Crescendo]: decide on ghostdag K based on proof pruning point DAA score
         let proof_pp_daa_score = proof[0].last().expect("checked if empty").daa_score;
         let ghostdag_k = self.ghostdag_k.get(proof_pp_daa_score);
@@ -265,6 +272,8 @@ impl PruningProofManager {
             }
             let mut selected_tip = None;
             for (i, header) in proof[level as usize].iter().enumerate() {
+                // SEDRA (security back-port, upstream 91bae3d0): a parentless non-genesis header, or too many parents
+                self.check_header_direct_parents(header)?;
                 let (header_level, pow_passes) = calc_block_level_check_pow_gated(header, self.max_block_level, header.aux_pow.as_deref(), self.aux_rule(header));
                 if header_level < level {
                     return Err(PruningImportError::PruningProofWrongBlockLevel(header.hash, header_level, level));
@@ -287,6 +296,10 @@ impl PruningProofManager {
                 if parents.is_empty() && i != 0 {
                     return Err(PruningImportError::PruningProofHeaderWithNoKnownParents(header.hash, level));
                 }
+
+                // SEDRA (security back-port, upstream 91bae3d0): proof headers bypass ordinary header validation, so
+                // check that the known parents still form an antichain before GHOSTDAG builds their merge set
+                super::check_proof_parents_antichain(header.hash, level, &parents, &*reachability_stores[level_idx].read())?;
 
                 let parents: BlockHashes = parents.push_if_empty(ORIGIN).into();
 

@@ -14,6 +14,10 @@ pub enum SyncManagerError {
 
     #[error("block locator low hash {0} is not on selected parent chain of high hash {1}")]
     LocatorLowHashNotInHighHashChain(Hash, Hash),
+
+    /// SEDRA (security back-port, upstream f5e02a22)
+    #[error("some data is missing for block {0}")]
+    MissingData(Hash),
 }
 
 pub type SyncManagerResult<T> = std::result::Result<T, SyncManagerError>;

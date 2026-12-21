@@ -203,14 +203,27 @@ impl IbdFlow {
                 .config
                 .finality_duration_in_milliseconds()
                 .get(hst_header.daa_score.saturating_sub(self.ctx.config.finality_depth().upper_bound()));
-            if unix_now() > consensus.async_creation_timestamp().await + finality_duration_in_milliseconds {
+            let now = unix_now();
+            if now > consensus.async_creation_timestamp().await.saturating_add(finality_duration_in_milliseconds) {
                 let fp = consensus.async_finality_point().await;
-                let fp_ts = consensus.async_get_header(fp).await?.timestamp;
-                if unix_now() < fp_ts + finality_duration_in_milliseconds * 3 / 2 {
+                let fp_header = consensus.async_get_header(fp).await?;
+                let fp_ts = fp_header.timestamp;
+                if now < fp_ts.saturating_add(finality_duration_in_milliseconds * 3 / 2) {
                     // We reject the headers proof if the node has a relatively up-to-date finality point and current
                     // consensus has matured for long enough (and not recently synced). This is mostly a spam-protector
                     // since subsequent checks identify these violations as well
                     // TODO (relaxed): consider performing additional actions on finality conflicts in addition to disconnecting from the peer (e.g., banning, rpc notification)
+                    return Ok(IbdType::None);
+                }
+
+                // SEDRA (security back-port, upstream 13f33d26): also estimate how recent local consensus is from the
+                // finality point and the DAA progress since it. A node whose finality point timestamp is old but whose
+                // sink has kept advancing is up to date, so a peer asking for a headers proof is most likely spam.
+                let sink_daa_score = consensus.async_get_sink_daa_score_timestamp().await.daa_score;
+                let target_time_per_block = self.ctx.config.target_time_per_block().get(hst_header.daa_score);
+                let daa_duration = sink_daa_score.saturating_sub(fp_header.daa_score).saturating_mul(target_time_per_block);
+                let rejection_deadline = fp_ts.saturating_add(daa_duration).saturating_add(finality_duration_in_milliseconds / 2);
+                if now < rejection_deadline {
                     return Ok(IbdType::None);
                 }
             }

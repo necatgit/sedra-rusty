@@ -41,6 +41,17 @@ use super::PruningProofManager;
 
 impl PruningProofManager {
     pub fn apply_proof(&self, mut proof: PruningPointProof, trusted_set: &[TrustedBlock]) -> PruningImportResult<()> {
+        // SEDRA (security back-ports, upstream 07ea553d, 6a2253b0, 91bae3d0): the trusted set arrives separately from the
+        // validated proof, so its headers get the same basic checks here
+        for tb in trusted_set {
+            super::validate_header_scores(&tb.block.header)?;
+            if tb.ghostdag.blue_score >= super::IMPORT_SCORE_LIMIT {
+                return Err(PruningImportError::BlueScoreTooLarge(tb.block.hash(), tb.ghostdag.blue_score, super::IMPORT_SCORE_LIMIT));
+            }
+            super::check_no_origin_parent(&tb.block.header)?;
+            self.check_header_direct_parents(&tb.block.header)?;
+        }
+
         let pruning_point_header = proof[0].last().unwrap().clone();
         let pruning_point = pruning_point_header.hash;
 
@@ -67,6 +78,21 @@ impl PruningProofManager {
         proof.iter_mut().for_each(|level_proof| {
             level_proof.sort_by(|a, b| a.blue_work.cmp(&b.blue_work));
         });
+
+        // SEDRA (security back-port, upstream 6a2253b0): every parent present among the imported headers must have
+        // less blue work than its child, so the blue-work order used below is a topological order
+        {
+            let blue_work_by_hash: BlockHashMap<_> = proof.iter().flatten().map(|header| (header.hash, header.blue_work)).collect();
+            for header in proof.iter().flatten() {
+                for parent in header.parents_by_level.iter().flatten() {
+                    if let Some(parent_blue_work) = blue_work_by_hash.get(parent) {
+                        if *parent_blue_work >= header.blue_work {
+                            return Err(PruningImportError::PruningProofNonTopologicalParent(header.hash, *parent));
+                        }
+                    }
+                }
+            }
+        }
 
         self.populate_reachability_and_headers(&proof);
 
@@ -100,6 +126,12 @@ impl PruningProofManager {
                         .collect_vec()
                         .push_if_empty(ORIGIN),
                 );
+
+                // SEDRA (security back-port, upstream 91bae3d0): the trusted headers can extend the parents checked during
+                // proof validation, so check the actual import parents before GHOSTDAG uses them
+                if level == 0 {
+                    super::check_proof_parents_antichain(header.hash, 0, &parents, &*self.reachability_store.read())?;
+                }
 
                 self.relations_stores.write()[level].insert(header.hash, parents.clone()).unwrap();
 

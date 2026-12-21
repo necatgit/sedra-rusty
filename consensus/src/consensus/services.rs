@@ -192,6 +192,8 @@ impl ConsensusServices {
             params.pruning_proof_m,
             params.anticone_finalization_depth(),
             params.ghostdag_k(),
+            // SEDRA (security back-port, upstream 91bae3d0): the larger of the two values, so no valid header is refused
+            params.max_block_parents().upper_bound(),
             is_consensus_exiting,
         ));
 

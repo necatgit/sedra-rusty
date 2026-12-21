@@ -2300,3 +2300,17 @@ async fn sedra_pruning_point_anticone_rejected_at_genesis_test() {
     }
     consensus.shutdown(wait_handles);
 }
+
+/// SEDRA (security back-port, upstream 3766a3b3): a UTXO set import names the validated pruning point or is refused
+#[tokio::test]
+async fn sedra_utxo_import_bound_to_pruning_point_test() {
+    let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().build();
+    let consensus = TestConsensus::new(&config);
+    let other = Hash::from_u64_word(0xbad);
+    let result = consensus.import_pruning_point_utxo_set(other, MuHash::new());
+    assert!(
+        matches!(result, Err(kaspa_consensus_core::errors::pruning::PruningImportError::UnexpectedPruningPoint { expected, actual })
+            if expected == config.genesis.hash && actual == other),
+        "{result:?}"
+    );
+}
