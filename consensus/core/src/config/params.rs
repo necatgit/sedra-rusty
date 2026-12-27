@@ -82,6 +82,15 @@ impl ForkActivation {
         current_daa_score >= self.0
     }
 
+    /// SEDRA (M10): the same activation `blocks` DAA score earlier. Never stays never; saturates at always.
+    pub fn early_by(self, blocks: u64) -> Self {
+        if self.0 == Self::NEVER {
+            self
+        } else {
+            Self(self.0.saturating_sub(blocks))
+        }
+    }
+
     /// Checks if the fork was "recently" activated, i.e., in the time frame of the provided range.
     /// This function returns false for forks that were always active, since they were never activated.
     pub fn is_within_range_from_activation(self, current_daa_score: u64, range: u64) -> bool {
@@ -295,6 +304,9 @@ pub struct Params {
 
     pub crescendo: CrescendoParams,
     pub crescendo_activation: ForkActivation,
+    /// SEDRA (M10): from this DAA score on, a block may meet its proof of work through a merged-mining proof
+    /// (SIP-0001 §4.4). Not scheduled on any network yet; chosen jointly with the Sedra team after a public testnet.
+    pub aux_pow_activation: ForkActivation,
 
     /// SEDRA v2.0.0 fair-restart difficulty reset: blocks with DAA score in
     /// `[difficulty_reset_activation_daa_score, + difficulty_reset_window_blocks)` require the genesis bits.
@@ -324,6 +336,16 @@ impl Params {
     /// Returns the size of the blocks window that is inspected to calculate the past median time.
     #[inline]
     #[must_use]
+    /// SEDRA (M10): from which DAA score a Sedra coinbase may carry no `SDM1` commitment (SIP-0001 §4.5):
+    /// `2 * finality_depth` before merged mining activates (decided 2026-11-10, as in ZKas). Starting at activation
+    /// left a gap: a block A just before activation could carry the commitment of a block B after it and be mined
+    /// natively, and B then used A as its "Kaspa parent" (the parent's network is not checked), so one solution paid
+    /// twice. A post-activation block can only merge blocks in the future of its finality point, which lies fewer
+    /// than `2 * finality_depth` DAA below it, so every A that may still carry a commitment is out of reach.
+    pub fn coinbase_commitment_ban_activation(&self) -> ForkActivation {
+        self.aux_pow_activation.early_by(2 * self.finality_depth().upper_bound())
+    }
+
     pub fn past_median_time_window_size(&self) -> ForkedParam<usize> {
         ForkedParam::new(
             self.prior_past_median_time_window_size(),
@@ -572,6 +594,8 @@ pub const MAINNET_PARAMS: Params = Params {
     crescendo: CRESCENDO,
     // Roughly 2025-05-05 1500 UTC
     crescendo_activation: ForkActivation::never(), // Sedra runs the pre-Crescendo (kaspad Go v0.12.15) rules
+    // SEDRA (#31, mainnet release 0.2.0): from `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` below (never while it is unset)
+    aux_pow_activation: mainnet_aux_pow_activation(),
     // SEDRA v2.0.0 relaunch rules, exactly as in sedrad v2.0.0 params.go
     difficulty_reset_activation_daa_score: 53_625_512,
     difficulty_reset_window_blocks: 2641,
@@ -629,11 +653,44 @@ pub const TESTNET_PARAMS: Params = Params {
     crescendo: CRESCENDO,
     // 18:30 UTC, March 6, 2025
     crescendo_activation: ForkActivation::never(), // Sedra runs the pre-Crescendo (kaspad Go v0.12.15) rules
+    // SEDRA (#13, SIP-0003 public testnet, release 0.2.0-testnet.1): merged mining activates at DAA score 345,600 of
+    // a fresh `sedra-testnet-10` chain mined from genesis (DAA score 0): 4 x 86,400, about four days at one block per
+    // second. The self-parent ban starts 2 x finality depth earlier, at 172,800 (about day 2). Method and dates in
+    // sedra-project testnet/RUNBOOK.md 3.1; values tested in sedra_auxpow_testnet_release_activation_test.
+    aux_pow_activation: ForkActivation::new(TESTNET_AUX_POW_ACTIVATION_DAA_SCORE),
     difficulty_reset_activation_daa_score: 0,
     difficulty_reset_window_blocks: 0,
     treasury_allocation_windows: &[],
     treasury_script_public_key: &[],
 };
+
+/// SEDRA (#13): merged-mining activation of the public testnet release (see `TESTNET_PARAMS`).
+pub const TESTNET_AUX_POW_ACTIVATION_DAA_SCORE: u64 = 345_600;
+
+/// SEDRA (#31, SIP-0001): THE MAINNET MERGED-MINING ACTIVATION DAA SCORE, set for release 0.2.0.
+///
+/// Release 0.2.0: D0 = 65,624,994 read 2026-12-27 18:30:15 UTC from api.sedracoin.com (public API node of the Sedra team), cross-checked with this project's public node; rate 0.99869 DAA/s measured from DAA 65,363,114 at 2026-12-24 17:39:48 UTC (Thu) and DAA 65,624,993 at 2026-12-27 18:30:12 UTC (Sun); target 2027-01-14 12:00 UTC; score = D0 + rate x (target - T0) = 67,154,766.5, rounded up to 67,155,000; ban start = 67,155,000 - 172,800 = 66,982,200. Expected activation about 2027-01-14 12:03 UTC, ban start about 2027-01-12 12:00 UTC.
+///
+/// `None` = not set: merged mining stays `never` on mainnet and this build behaves like 0.1.1 there. It is set ONLY
+/// after the activation date has been agreed with the Sedra team, in the release commit, and nowhere else (the
+/// self-parent ban follows from it: `Params::coinbase_commitment_ban_activation`, activation - 172,800 on mainnet).
+/// While it is `None` the release gate `sedra_mainnet_release_gate` fails, so a mainnet release cannot be tagged
+/// without it (sedra-project `release/v0.2.0-checklist.md`).
+///
+/// How the score is computed from the agreed date (checklist, "Activation score"):
+/// `score = D0 + rate * (T_activation - T0)`, where `D0` is the virtual DAA score of an upgraded, synced mainnet node
+/// read at the UTC time `T0` (`sedractl -a GetBlockDagInfo`), `rate` is the measured DAA rate between two block headers
+/// at least two days apart, e.g. the pruning point and the tip (about 1.0 per second), and `T_activation` is the agreed date and time (UTC). Round to a whole 1,000. Then check:
+/// the ban start (score - 172,800) lies at least 15 days after the announcement, and score > the current score.
+pub const MAINNET_AUX_POW_ACTIVATION_DAA_SCORE: Option<u64> = Some(67_155_000);
+
+/// SEDRA (#31): `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` as a fork activation (`never` while it is unset).
+pub const fn mainnet_aux_pow_activation() -> ForkActivation {
+    match MAINNET_AUX_POW_ACTIVATION_DAA_SCORE {
+        Some(daa_score) => ForkActivation::new(daa_score),
+        None => ForkActivation::never(),
+    }
+}
 
 pub const SIMNET_PARAMS: Params = Params {
     dns_seeders: &[],
@@ -682,6 +739,7 @@ pub const SIMNET_PARAMS: Params = Params {
 
     crescendo: CRESCENDO,
     crescendo_activation: ForkActivation::never(), // Sedra runs the pre-Crescendo (kaspad Go v0.12.15) rules
+    aux_pow_activation: ForkActivation::never(), // SEDRA (M10): merged mining not scheduled
     difficulty_reset_activation_daa_score: 0,
     difficulty_reset_window_blocks: 0,
     treasury_allocation_windows: &[],
@@ -739,6 +797,7 @@ pub const DEVNET_PARAMS: Params = Params {
     crescendo: CRESCENDO,
     // TODO: Set this to always after the fork
     crescendo_activation: ForkActivation::never(), // Sedra runs the pre-Crescendo (kaspad Go v0.12.15) rules
+    aux_pow_activation: ForkActivation::never(), // SEDRA (M10): merged mining not scheduled
     difficulty_reset_activation_daa_score: 0,
     difficulty_reset_window_blocks: 0,
     treasury_allocation_windows: &[],

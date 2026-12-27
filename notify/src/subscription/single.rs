@@ -383,11 +383,15 @@ impl Display for UtxosChangedSubscription {
 
 impl Drop for UtxosChangedSubscription {
     fn drop(&mut self) {
-        trace!(
-            "UtxosChangedSubscription: {} in total (drop {})",
-            UTXOS_CHANGED_SUBSCRIPTIONS.fetch_sub(1, Ordering::SeqCst) - 1,
-            self
-        );
+        // SEDRA (back-port, upstream rusty-kaspa 3be6630f): the counter is only for logging and only counts while trace
+        // logging is on. If trace was turned on after this subscription was created, it can be 0 here: no underflow panic.
+        let subscriptions =
+            match UTXOS_CHANGED_SUBSCRIPTIONS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1)) {
+                Ok(previous) => previous - 1,
+                Err(current) => current,
+            };
+
+        trace!("UtxosChangedSubscription: {} in total (drop {})", subscriptions, self);
     }
 }
 
@@ -588,6 +592,19 @@ mod tests {
     use super::*;
     use crate::{address::test_helpers::get_3_addresses, scope::BlockAddedScope};
     use std::collections::hash_map::DefaultHasher;
+
+    /// SEDRA (back-port, upstream rusty-kaspa 3be6630f): the subscription counter only counts while trace logging is on, so
+    /// subscriptions created before trace was turned on and dropped after must not underflow it (a panic with overflow checks)
+    #[test]
+    fn sedra_subscription_counter_does_not_underflow_test() {
+        let previous = log::max_level();
+        log::set_max_level(log::LevelFilter::Off);
+        let subscriptions = (0..1_000).map(|i| UtxosChangedSubscription::new(UtxosChangedState::None, i)).collect_vec();
+        log::set_max_level(log::LevelFilter::Trace);
+        drop(subscriptions);
+        drop(UtxosChangedSubscription::new(UtxosChangedState::None, 0));
+        log::set_max_level(previous);
+    }
 
     #[test]
     fn test_subscription_hash() {

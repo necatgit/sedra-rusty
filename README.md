@@ -12,6 +12,18 @@ mining with Kaspa, is a separate hard fork that needs agreement first; nothing o
 
 ## Status
 
+> **Mainnet release 0.2.0** (tag `sedra-v0.2.0`, 2026-12-28): merged mining with Kaspa on Sedra mainnet
+> (SIP-0001), tested on the public testnet. **Merged mining activates at DAA score 67,155,000** (about
+> 2027-01-14 12:03 UTC); the self-parent ban starts at **66,982,200** (about 2027-01-12 12:00 UTC). **Every Sedra node must
+> run 0.2.0 before 66,982,200**, including sedrad 2.0.0 and sedra-rusty 0.1.x. Upgrade guide:
+> `docs/MAINNET-UPGRADE.md` in [sedra-project](https://github.com/necatgit/sedra-project).
+
+> **Testnet release 0.2.0-testnet.1** (branch `release-0.2.0-testnet.1`, tag `sedra-v0.2.0-testnet.1` once signed):
+> for the public merged-mining testnet `sedra-testnet-10` only. It refuses to start without `--testnet` (or
+> `--devnet`/`--simnet`), so it cannot run as a mainnet node. Merged mining activates on the testnet at DAA score
+> 345,600, the self-parent ban starts at 172,800. Participant guide: `testnet/GUIDE.md` in
+> [sedra-project](https://github.com/necatgit/sedra-project). For Sedra mainnet use 0.1.1 below.
+
 **Released: [0.1.1](https://github.com/necatgit/sedra-rusty/releases/latest)**, the same consensus rules as Sedra
 mainnet today (sedrad v2.0.0). Merged mining is not part of it.
 

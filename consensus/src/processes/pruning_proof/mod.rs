@@ -18,6 +18,7 @@ use kaspa_consensus_core::{
     blockhash::{self, BlockHashExtensions},
     config::params::ForkedParam,
     errors::{
+        block::RuleError,
         consensus::{ConsensusError, ConsensusResult},
         pruning::{PruningImportError, PruningImportResult},
     },
@@ -28,8 +29,9 @@ use kaspa_consensus_core::{
 };
 use kaspa_core::info;
 use kaspa_database::{prelude::StoreResultExtensions, utils::DbLifetime};
+use kaspa_consensus_core::config::params::ForkActivation;
 use kaspa_hashes::Hash;
-use kaspa_pow::calc_block_level;
+use kaspa_pow::auxpow::{calc_block_level_check_pow_gated, AuxRule};
 use thiserror::Error;
 
 use crate::{
@@ -47,7 +49,7 @@ use crate::{
             past_pruning_points::{DbPastPruningPointsStore, PastPruningPointsStore},
             pruning::{DbPruningStore, PruningStoreReader},
             pruning_samples::{DbPruningSamplesStore, PruningSamplesStore},
-            reachability::DbReachabilityStore,
+            reachability::{DbReachabilityStore, ReachabilityStoreReader},
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::DbSelectedChainStore,
             tips::DbTipsStore,
@@ -126,14 +128,82 @@ pub struct PruningProofManager {
 
     max_block_level: BlockLevel,
     genesis_hash: Hash,
+    aux_pow_activation: ForkActivation,
     pruning_proof_m: u64,
     anticone_finalization_depth: ForkedParam<u64>,
     ghostdag_k: ForkedParam<KType>,
+    /// SEDRA (security back-port, upstream 91bae3d0): bounds the direct parents of proof headers, which bypass ordinary
+    /// header validation (and keeps the antichain check below linear in practice)
+    max_block_parents: u8,
 
     is_consensus_exiting: Arc<AtomicBool>,
 }
 
+/// SEDRA (security back-port, upstream 07ea553d): proof and trusted scores above this are rejected (overflow guard)
+pub(super) const IMPORT_SCORE_LIMIT: u64 = u64::MAX / 2;
+
+pub(super) fn validate_header_scores(header: &Header) -> Result<(), PruningImportError> {
+    if header.blue_score >= IMPORT_SCORE_LIMIT {
+        return Err(PruningImportError::BlueScoreTooLarge(header.hash, header.blue_score, IMPORT_SCORE_LIMIT));
+    }
+    if header.daa_score >= IMPORT_SCORE_LIMIT {
+        return Err(PruningImportError::DaaScoreTooLarge(header.hash, header.daa_score, IMPORT_SCORE_LIMIT));
+    }
+    Ok(())
+}
+
+/// SEDRA (security back-port, upstream 6a2253b0): ORIGIN is a virtual hash and can never be a real parent
+pub(super) fn check_no_origin_parent(header: &Header) -> Result<(), PruningImportError> {
+    if header.parents_by_level.iter().any(|parents| parents.contains(&blockhash::ORIGIN)) {
+        return Err(RuleError::OriginParent.into());
+    }
+    Ok(())
+}
+
+/// SEDRA (security back-port, upstream 91bae3d0): the known parents of a proof header must be an antichain before
+/// GHOSTDAG builds their merge set
+pub(super) fn check_proof_parents_antichain(
+    header: Hash,
+    level: BlockLevel,
+    parents: &[Hash],
+    reachability_store: &(impl ReachabilityStoreReader + ?Sized),
+) -> Result<(), PruningImportError> {
+    let is_ancestor = |ancestor: Hash, descendant: Hash| {
+        crate::processes::reachability::inquirer::is_dag_ancestor_of(reachability_store, ancestor, descendant)
+            .map_err(|err| PruningImportError::PruningProofReachabilityError(header, level, err.to_string()))
+    };
+    for (parent_a, parent_b) in parents.iter().copied().tuple_combinations() {
+        if is_ancestor(parent_a, parent_b)? || is_ancestor(parent_b, parent_a)? {
+            return Err(PruningImportError::PruningProofInvalidParentsRelation(header, parent_a, parent_b, level));
+        }
+    }
+    Ok(())
+}
+
 impl PruningProofManager {
+    /// SEDRA (security back-port, upstream 91bae3d0)
+    pub(super) fn check_header_direct_parents(&self, header: &Header) -> Result<(), PruningImportError> {
+        let count = header.direct_parents().len();
+        if count == 0 && header.hash != self.genesis_hash {
+            return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
+        }
+        if count > self.max_block_parents as usize {
+            return Err(RuleError::TooManyParents(count, self.max_block_parents as usize).into());
+        }
+        Ok(())
+    }
+
+    /// SEDRA (M10): the merged-mining rule for a header (SIP-0001 §4.7: pruning-proof levels use the same dual rule).
+    fn aux_rule(&self, header: &Header) -> AuxRule {
+        AuxRule::new(self.aux_pow_activation.is_active(header.daa_score), self.genesis_hash)
+    }
+
+    /// SEDRA (M10): block level as at acceptance: from the parent's work for a merged-mined block. The native-only
+    /// calculation would give such a block a far lower level and reject valid proofs.
+    pub(crate) fn calc_block_level(&self, header: &Header) -> BlockLevel {
+        calc_block_level_check_pow_gated(header, self.max_block_level, header.aux_pow.as_deref(), self.aux_rule(header)).0
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DB>,
@@ -145,9 +215,11 @@ impl PruningProofManager {
         window_manager: DbWindowManager,
         max_block_level: BlockLevel,
         genesis_hash: Hash,
+        aux_pow_activation: ForkActivation,
         pruning_proof_m: u64,
         anticone_finalization_depth: ForkedParam<u64>,
         ghostdag_k: ForkedParam<KType>,
+        max_block_parents: u8,
         is_consensus_exiting: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -175,7 +247,9 @@ impl PruningProofManager {
             cached_anticone: Mutex::new(None),
 
             max_block_level,
+            max_block_parents,
             genesis_hash,
+            aux_pow_activation,
             pruning_proof_m,
             anticone_finalization_depth,
             ghostdag_k,
@@ -214,7 +288,7 @@ impl PruningProofManager {
                 continue;
             }
 
-            let block_level = calc_block_level(header, self.max_block_level);
+            let block_level = self.calc_block_level(header);
             self.headers_store.insert(header.hash, header.clone(), block_level).unwrap();
         }
 
@@ -420,5 +494,47 @@ impl PruningProofManager {
         } else {
             Err(ConsensusError::PruningPointInsufficientDepth)
         }
+    }
+}
+
+/// SEDRA (security back-ports from rusty-kaspa v2.3.0): the pruning proof import helpers
+#[cfg(test)]
+mod sedra_proof_import_checks_tests {
+    use super::*;
+    use crate::{model::stores::reachability::MemoryReachabilityStore, processes::reachability::tests::TreeBuilder};
+
+    #[test]
+    fn sedra_proof_parents_must_be_an_antichain() {
+        // origin -> a -> b, origin -> c (a tree is enough: parents are compared pairwise by reachability)
+        let (a, b, c) = (Hash::from_u64_word(1), Hash::from_u64_word(2), Hash::from_u64_word(3));
+        let mut store = MemoryReachabilityStore::new();
+        TreeBuilder::new(&mut store).init().add_block(a, blockhash::ORIGIN).add_block(b, a).add_block(c, blockhash::ORIGIN);
+        let h = Hash::from_u64_word(9);
+        assert!(check_proof_parents_antichain(h, 0, &[b, c], &store).is_ok());
+        assert!(check_proof_parents_antichain(h, 0, &[a], &store).is_ok());
+        assert!(matches!(
+            check_proof_parents_antichain(h, 3, &[a, b], &store),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(x, p1, p2, 3)) if x == h && p1 == a && p2 == b
+        ));
+        assert!(matches!(
+            check_proof_parents_antichain(h, 0, &[b, c, a], &store),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(..))
+        ));
+    }
+
+    #[test]
+    fn sedra_proof_header_scores_and_origin_parent() {
+        let mut header = Header::from_precomputed_hash(Hash::from_u64_word(5), vec![Hash::from_u64_word(4)]);
+        header.blue_score = IMPORT_SCORE_LIMIT - 1;
+        header.daa_score = IMPORT_SCORE_LIMIT - 1;
+        assert!(validate_header_scores(&header).is_ok());
+        assert!(check_no_origin_parent(&header).is_ok());
+        header.blue_score = IMPORT_SCORE_LIMIT;
+        assert!(matches!(validate_header_scores(&header), Err(PruningImportError::BlueScoreTooLarge(..))));
+        header.blue_score = 0;
+        header.daa_score = u64::MAX;
+        assert!(matches!(validate_header_scores(&header), Err(PruningImportError::DaaScoreTooLarge(..))));
+        header.parents_by_level = vec![vec![Hash::from_u64_word(4)], vec![blockhash::ORIGIN]];
+        assert!(matches!(check_no_origin_parent(&header), Err(PruningImportError::PruningImportRuleError(RuleError::OriginParent))));
     }
 }

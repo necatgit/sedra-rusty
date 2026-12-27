@@ -58,6 +58,10 @@ pub enum PruningImportError {
     #[error("the imported multiset hash was expected to be {0} and was actually {1}")]
     ImportedMultisetHashMismatch(Hash, Hash),
 
+    /// SEDRA (security back-port, upstream 3766a3b3)
+    #[error("expected pruning point {expected}, got {actual}")]
+    UnexpectedPruningPoint { expected: Hash, actual: Hash },
+
     #[error("pruning import data lead to validation rule error")]
     PruningImportRuleError(#[from] RuleError),
 
@@ -87,6 +91,25 @@ pub enum PruningImportError {
 
     #[error("got trusted block {0} in the future of the pruning point {1}")]
     TrustedBlockInPruningPointFuture(Hash, Hash),
+
+    // SEDRA (security back-ports from rusty-kaspa v2.3.0, see SEDRA.md): stricter pruning proof import checks
+    #[error("the proof header {0} has no parents and isn't genesis")]
+    NonGenesisParentlessHeader(Hash),
+
+    #[error("block {0} has blue score {1} at or above the import limit {2}")]
+    BlueScoreTooLarge(Hash, u64, u64),
+
+    #[error("block {0} has DAA score {1} at or above the import limit {2}")]
+    DaaScoreTooLarge(Hash, u64, u64),
+
+    #[error("the proof header {0} has parent {1} with equal or greater blue work")]
+    PruningProofNonTopologicalParent(Hash, Hash),
+
+    #[error("the proof header {0} has parents {1} and {2} at level {3} that are not an antichain")]
+    PruningProofInvalidParentsRelation(Hash, Hash, Hash, BlockLevel),
+
+    #[error("reachability error for proof header {0} at level {1}: {2}")]
+    PruningProofReachabilityError(Hash, BlockLevel, String),
 }
 
 pub type PruningImportResult<T> = std::result::Result<T, PruningImportError>;

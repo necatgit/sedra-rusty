@@ -233,47 +233,26 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
                     Script,
                 }
 
-                #[derive(Debug, Clone, Deserialize)]
-                #[serde(untagged)]
-                pub enum Value<'a> {
-                    U16(u16),
-                    #[serde(borrow)]
-                    String(Cow<'a, str>),
-                }
-                impl From<Value<'_>> for u16 {
-                    fn from(value: Value<'_>) -> Self {
-                        let Value::U16(v) = value else { panic!("unexpected conversion: {value:?}") };
-                        v
-                    }
-                }
-
-                impl TryFrom<Value<'_>> for Vec<u8> {
-                    type Error = faster_hex::Error;
-
-                    fn try_from(value: Value) -> Result<Self, Self::Error> {
-                        match value {
-                            Value::U16(_) => {
-                                panic!("unexpected conversion: {value:?}")
-                            }
-                            Value::String(script) => {
-                                let mut script_bytes = vec![0u8; script.len() / 2];
-                                faster_hex::hex_decode(script.as_bytes(), script_bytes.as_mut_slice())?;
-
-                                Ok(script_bytes)
-                            }
-                        }
-                    }
-                }
+                // SEDRA (security back-port, upstream bdd83852): a wrong value type (a string version, a numeric
+                // script) is a serde error, not a panic. kaspad exits on any panic, so a malformed JSON request
+                // (wRPC) could stop the node.
+                #[derive(Deserialize)]
+                struct BorrowedScript<'a>(#[serde(borrow)] Cow<'a, str>);
 
                 let mut version: Option<u16> = None;
                 let mut script: Option<Vec<u8>> = None;
 
-                while let Some((key, value)) = access.next_entry::<Field, Value>()? {
+                while let Some(key) = access.next_key::<Field>()? {
                     match key {
                         Field::Version => {
-                            version = Some(value.into());
+                            version = Some(access.next_value()?);
                         }
-                        Field::Script => script = Some(value.try_into().map_err(Error::custom)?),
+                        Field::Script => {
+                            let BorrowedScript(value) = access.next_value()?;
+                            let mut script_bytes = vec![0u8; value.len() / 2];
+                            faster_hex::hex_decode(value.as_bytes(), script_bytes.as_mut_slice()).map_err(Error::custom)?;
+                            script = Some(script_bytes);
+                        }
                     }
                     if version.is_some() && script.is_some() {
                         break;
@@ -409,6 +388,17 @@ mod tests {
     use js_sys::Object;
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen::__rt::IntoJsResult;
+
+    /// SEDRA (security back-port, upstream bdd83852): wrong value types are errors, not panics (a panic exits kaspad)
+    #[test]
+    fn sedra_spk_serde_malformed_values_are_errors() {
+        assert!(serde_json::from_str::<ScriptPublicKey>(r#"{"version":"0","script":"00"}"#).is_err());
+        assert!(serde_json::from_str::<ScriptPublicKey>(r#"{"version":0,"script":1}"#).is_err());
+        assert!(serde_json::from_str::<ScriptPublicKey>(r#"{"version":0,"script":"zz"}"#).is_err());
+        let spk = serde_json::from_str::<ScriptPublicKey>(r#"{"version":1,"script":"0a0b"}"#).unwrap();
+        assert_eq!(spk.version(), 1);
+        assert_eq!(spk.script(), &[0x0a, 0x0b]);
+    }
 
     #[test]
     fn test_spk_serde_json() {

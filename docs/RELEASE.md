@@ -88,6 +88,18 @@ from the published one.
   `3113bfe4…`). In 0.1.0 the script ended with exit code 1 after a complete build, because its last step,
   `kaspad --version`, exits with 1 after printing (upstream behaviour); fixed in 0.1.1.
 
+## Testnet releases
+
+A testnet release (for example `0.2.0-testnet.1`) is for the public test network `sedra-testnet-10` only:
+
+- it is cut as `release-X.Y.Z-testnet.N` from the testnet branch, never merged into `main`, and its tag is
+  `sedra-vX.Y.Z-testnet.N`;
+- it is published on GitHub as a **pre-release**, so "latest release" keeps pointing at the mainnet release;
+- the binary refuses to start without `--testnet` (or `--devnet`, `--simnet`), so it cannot run as a mainnet node by
+  accident;
+- it is built, verified and signed exactly like a mainnet release (this file); the archive is
+  `sedra-rusty-X.Y.Z-testnet.N-linux-amd64.tar.gz`.
+
 ## If your checksum differs
 
 Open an issue with your `dist/SHA256SUMS`, `dist/sedra-rusty-*/BUILDINFO`, the output of `docker version` (or
@@ -99,7 +111,9 @@ claimed, or the published binary is not what the source produces. Both must be f
 1. Full test run on the release commit (`cargo test --release --no-fail-fast --workspace --exclude kaspa-wasm
    --exclude kaspa-wallet-pskt`), result recorded in the release notes.
 2. Cut the release branch `release-X.Y.Z` from `dev`; set the release in `core/src/kaspad_env.rs` (`sedra_release`)
-   there. Only release fixes and docs go on it. An urgent fix while `dev` holds unreleased work goes on a hotfix
+   there. Only release fixes and docs go on it. A release that schedules a consensus change (0.2.0: merged mining) sets
+   its activation score in the release commit only, and `cargo test --release -p kaspa-consensus
+   sedra_mainnet_release_gate -- --ignored` must pass before the tag; the checksums are taken after that commit. An urgent fix while `dev` holds unreleased work goes on a hotfix
    branch `hotfix-X.Y.Z` cut from `main` instead, and follows the same steps.
 3. Merge it into `main` as a merge commit (`git merge --no-ff`) and sign the tag `sedra-vX.Y.Z` on that commit with the
    release key. The key stays on its own machine: the tag text is built where the repository is, signed on the key's machine
