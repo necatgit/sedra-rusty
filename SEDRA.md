@@ -6,10 +6,10 @@ moves Sedra to the Rust codebase. It is part of the
 [Sedra project](https://github.com/necatgit/sedra-project) (public since 2026-11-21); the reasoning is in its
 `research/0004-rust-path.md`.
 
-**Status: release 0.1.1 (2026-11-14), the same consensus rules as sedrad v2.0.0. Merged mining is not part of it.**
-Testnet release 0.2.0-testnet.1 (branch `release-0.2.0-testnet.1`, for the public testnet only; see "Public testnet
-kit" below). Mainnet release 0.2.0 in preparation (branch `release-0.2.0`, activation score not set yet; see "Mainnet
-release 0.2.0" below).
+**Status: release 0.2.0 (2026-12-28): merged mining with Kaspa from DAA score 67,155,000 (about
+2027-01-14 12:03 UTC), self-parent ban from 66,982,200 (about 2027-01-12 12:00 UTC).** Release 0.1.1 (2026-11-14) has the
+consensus rules of sedrad v2.0.0 without merged mining and must be upgraded before the ban start. Testnet release
+0.2.0-testnet.1 (branch `release-0.2.0-testnet.1`, for the public testnet only; see "Public testnet kit" below).
 
 ## Branches
 
@@ -254,12 +254,11 @@ both signed mainnet releases are ancestors; tag `sedra-v0.2.0-testnet.1`, never 
 
 **Mainnet release 0.2.0** (#31; branch `release-0.2.0`, cut 2026-12-19 from `release-0.2.0-testnet.1` with `dev`
 (`df74fb6d`, `--version`/`--help` exit 0) and `testnet-kit` (kit and status-page fixes from the testnet, all under
-`contrib/testnet/`) merged in; not tagged yet):
+`contrib/testnet/`) merged in; tag `sedra-v0.2.0` on the merge into `main`, 2026-12-28):
 
 - `MAINNET_PARAMS.aux_pow_activation` comes from ONE constant, `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` in
-  `consensus/core/src/config/params.rs`. It is a **placeholder (`None` = `never`)** until the activation date is agreed
-  with the Sedra team; the doc comment there and sedra-project `release/v0.2.0-checklist.md` say how the score is
-  computed from the date. The self-parent ban starts at score - 172,800 (2 x finality depth 86,400). Testnet keeps
+  `consensus/core/src/config/params.rs`. It is **67,155,000**, set in the release commit:
+  D0 = 65,624,994 read 2026-12-27 18:30:15 UTC from api.sedracoin.com (public API node of the Sedra team), cross-checked with this project's public node; rate 0.99869 DAA/s measured from DAA 65,363,114 at 2026-12-24 17:39:48 UTC (Thu) and DAA 65,624,993 at 2026-12-27 18:30:12 UTC (Sun); target 2027-01-14 12:00 UTC; score = D0 + rate x (target - T0) = 67,154,766.5, rounded up to 67,155,000; ban start = 67,155,000 - 172,800 = 66,982,200. The self-parent ban starts at score - 172,800 (2 x finality depth 86,400). Testnet keeps
   345,600; devnet and simnet stay `never`.
 - `sedra_release()` = `0.2.0`, so the binary runs on mainnet (no `-testnet` refusal).
 - Tests: `sedra_mainnet_release_activation_test` (mainnet takes its activation only from the constant; with a score set,

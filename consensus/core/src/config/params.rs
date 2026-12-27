@@ -667,7 +667,9 @@ pub const TESTNET_PARAMS: Params = Params {
 /// SEDRA (#13): merged-mining activation of the public testnet release (see `TESTNET_PARAMS`).
 pub const TESTNET_AUX_POW_ACTIVATION_DAA_SCORE: u64 = 345_600;
 
-/// SEDRA (#31, SIP-0001): THE MAINNET MERGED-MINING ACTIVATION DAA SCORE. ********** PLACEHOLDER **********
+/// SEDRA (#31, SIP-0001): THE MAINNET MERGED-MINING ACTIVATION DAA SCORE, set for release 0.2.0.
+///
+/// Release 0.2.0: D0 = 65,624,994 read 2026-12-27 18:30:15 UTC from api.sedracoin.com (public API node of the Sedra team), cross-checked with this project's public node; rate 0.99869 DAA/s measured from DAA 65,363,114 at 2026-12-24 17:39:48 UTC (Thu) and DAA 65,624,993 at 2026-12-27 18:30:12 UTC (Sun); target 2027-01-14 12:00 UTC; score = D0 + rate x (target - T0) = 67,154,766.5, rounded up to 67,155,000; ban start = 67,155,000 - 172,800 = 66,982,200. Expected activation about 2027-01-14 12:03 UTC, ban start about 2027-01-12 12:00 UTC.
 ///
 /// `None` = not set: merged mining stays `never` on mainnet and this build behaves like 0.1.1 there. It is set ONLY
 /// after the activation date has been agreed with the Sedra team, in the release commit, and nowhere else (the
@@ -680,7 +682,7 @@ pub const TESTNET_AUX_POW_ACTIVATION_DAA_SCORE: u64 = 345_600;
 /// read at the UTC time `T0` (`sedractl -a GetBlockDagInfo`), `rate` is the measured DAA rate between two block headers
 /// at least two days apart, e.g. the pruning point and the tip (about 1.0 per second), and `T_activation` is the agreed date and time (UTC). Round to a whole 1,000. Then check:
 /// the ban start (score - 172,800) lies at least 15 days after the announcement, and score > the current score.
-pub const MAINNET_AUX_POW_ACTIVATION_DAA_SCORE: Option<u64> = None;
+pub const MAINNET_AUX_POW_ACTIVATION_DAA_SCORE: Option<u64> = Some(67_155_000);
 
 /// SEDRA (#31): `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` as a fork activation (`never` while it is unset).
 pub const fn mainnet_aux_pow_activation() -> ForkActivation {
