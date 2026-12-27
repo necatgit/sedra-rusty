@@ -108,6 +108,11 @@ as run with UPnP disabled) were merged together with the hardening changes on 20
 | P2P reject messages without retry | `69a1a6f8` | not needed | our `Router::enqueue` uses `try_send` and never waits |
 | Test fix for an earlier regression | `ebbdb381` | not needed | test-only, for a test we do not have |
 
+**Also back-ported (on `release-0.2.0`, 2026-12-27):** the `UtxosChanged` subscription counter, used only for trace logging,
+no longer underflows when trace logging is turned on after a subscription was created (upstream `3be6630f`, this part
+only; test `sedra_subscription_counter_does_not_underflow_test`). A node sets its log level once at start and was not
+affected; the test suite failed now and then, because tests share one process.
+
 From the back-port list (#29), the must-fix and should items were merged first. The optional back-ports below were
 merged after the seven-day run (M9), so that the run measured one version (tested on their branch: full suite 518
 passed, 0 failed):
