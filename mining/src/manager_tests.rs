@@ -1175,6 +1175,158 @@ mod tests {
         assert!(validate_and_insert_mutable_transaction(&mining_manager, consensus.as_ref(), too_big_tx.clone()).is_err());
     }
 
+    /// SEDRA: a transaction is in the orphan pool or in the transaction pool, not in both.
+    #[test]
+    fn sedra_transaction_pools_stay_disjoint_test() {
+        const TX_COUNT: usize = 5;
+        let consensus = Arc::new(ConsensusMock::new());
+        let mut config = Config::build_default(ForkedParam::new_const(TARGET_TIME_PER_BLOCK), false, MAX_BLOCK_MASS);
+        config.maximum_transaction_count = TX_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let insert = |tx: &Transaction| {
+            mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx.clone(),
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            )
+        };
+
+        let funding_txs = create_and_add_funding_transactions(&consensus, TX_COUNT + 1);
+        let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let child = create_transaction(&parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+
+        // The mempool handles the block of the parent, but the virtual state does not include the outputs of the parent yet
+        // (the block is not merged so far). The child arrives now and becomes an orphan which no later event releases.
+        mining_manager.handle_new_block_transactions(consensus.as_ref(), 2, &build_block_transactions(once(&parent))).unwrap();
+        assert!(insert(&child).unwrap().accepted.is_empty());
+        assert!(mining_manager.has_transaction(&child.id(), TransactionQuery::OrphansOnly));
+
+        // The virtual state catches up and the child is submitted again
+        consensus.add_transaction(parent, 2);
+        assert_eq!(insert(&child).unwrap().accepted.len(), 1);
+        assert!(mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly));
+        let duplicate = mining_manager.has_transaction(&child.id(), TransactionQuery::OrphansOnly);
+
+        // Fill the pool with better paying transactions. The last one needs the place of the child.
+        for funding_tx in funding_txs[1..].iter() {
+            insert(&create_transaction(funding_tx, 50 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE)).unwrap();
+        }
+        assert_transaction_count(&mining_manager, TX_COUNT, "the pool should be full");
+        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::All), "the child should have been evicted");
+        assert!(!duplicate, "the child was in the orphan pool and in the transaction pool at the same time");
+    }
+
+    /// SEDRA: random insertions (chains, orphans, outdated validation results, replacements, both priorities, various
+    /// sizes) and blocks on tiny pools. The limits hold at any time and no transaction is in
+    /// both pools.
+    #[test]
+    fn sedra_mempool_limits_stress_test() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut evicted = 0;
+        for seed in 0..60u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let consensus = Arc::new(ConsensusMock::new());
+            let mut config = Config::build_default(ForkedParam::new_const(TARGET_TIME_PER_BLOCK), false, MAX_BLOCK_MASS);
+            config.maximum_transaction_count = if seed % 2 == 0 { 8 } else { 1000 };
+            config.mempool_size_limit = if seed % 2 == 0 { 1_000_000 } else { 30_000 };
+            let (max_count, max_size) = (config.maximum_transaction_count, config.mempool_size_limit);
+            let counters = Arc::new(MiningCounters::default());
+            let mining_manager = MiningManager::with_config(config, None, counters.clone());
+
+            // Chains of transactions, each spending the only output of its predecessor, and a few double spends of them
+            let mut txs = vec![];
+            for funding in create_and_add_funding_transactions(&consensus, 24) {
+                let mut previous = funding;
+                for _ in 0..rng.gen_range(1..5) {
+                    let fee = DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE * rng.gen_range(10..400);
+                    let mut tx = create_transaction(&previous, fee);
+                    tx.payload = vec![0u8; rng.gen_range(0..8) * 500];
+                    tx.finalize();
+                    if rng.gen_ratio(1, 4) {
+                        txs.push(create_transaction(&previous, 5 * fee));
+                    }
+                    txs.push(tx.clone());
+                    previous = tx;
+                }
+            }
+
+            for _ in 0..1500 {
+                let tx = txs.choose(&mut rng).unwrap();
+                match rng.gen_range(0..40) {
+                    0 => {
+                        // Accepted by a block, with or without the mempool being told
+                        if consensus.can_finance_transaction(&MutableTransaction::from_tx(tx.clone())) {
+                            consensus.add_transaction(tx.clone(), 1);
+                            if rng.gen() {
+                                let block_txs = build_block_transactions(once(tx));
+                                mining_manager.handle_new_block_transactions(consensus.as_ref(), 2, &block_txs).unwrap();
+                            }
+                        }
+                    }
+                    x => {
+                        if x < 8 {
+                            consensus.set_status(tx.id(), Err(TxRuleError::MissingTxOutpoints));
+                        }
+                        let _ = mining_manager.validate_and_insert_transaction(
+                            consensus.as_ref(),
+                            tx.clone(),
+                            if rng.gen_ratio(1, 10) { Priority::High } else { Priority::Low },
+                            if rng.gen_ratio(1, 10) { Orphan::Forbidden } else { Orphan::Allowed },
+                            if rng.gen() { RbfPolicy::Allowed } else { RbfPolicy::Forbidden },
+                        );
+                        consensus.set_status(tx.id(), Ok(()));
+                    }
+                }
+                assert!(mining_manager.transaction_count(TransactionQuery::TransactionsOnly) <= max_count, "seed {seed}");
+                assert!(mining_manager.get_estimated_size() <= max_size, "seed {seed}");
+                for tx in txs.iter() {
+                    assert!(
+                        !(mining_manager.has_transaction(&tx.id(), TransactionQuery::TransactionsOnly)
+                            && mining_manager.has_transaction(&tx.id(), TransactionQuery::OrphansOnly)),
+                        "seed {seed}: a transaction is in both pools"
+                    );
+                }
+            }
+            evicted += counters.snapshot().tx_evicted_counts;
+        }
+        assert!(evicted > 1000, "the test should evict transactions, evicted {evicted}");
+    }
+
+    /// SEDRA (upstream issue #1212): when a transaction is removed with its redeemers, its orphan redeemers must go as well.
+    /// They stayed with a cached entry of an output which no longer exists and later entered the transaction pool.
+    #[test]
+    fn sedra_orphans_of_replaced_transaction_are_removed_test() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let config = Config::build_default(ForkedParam::new_const(TARGET_TIME_PER_BLOCK), false, MAX_BLOCK_MASS);
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let insert = |tx: &Transaction| {
+            mining_manager
+                .validate_and_insert_transaction(consensus.as_ref(), tx.clone(), Priority::Low, Orphan::Allowed, RbfPolicy::Allowed)
+                .unwrap()
+        };
+        let funding_txs = create_and_add_funding_transactions(&consensus, 2);
+        let fee = DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE;
+        let parent = create_transaction(&funding_txs[0], fee);
+        let missing = create_transaction(&funding_txs[1], fee);
+        let replacement = create_transaction(&funding_txs[0], 20 * fee);
+        // orphan1 spends the parent and a missing transaction, orphan2 spends orphan1
+        let orphan1 = create_transaction_with_change([&parent, &missing].into_iter(), vec![0], None, fee);
+        let orphan2 = create_transaction(&orphan1, fee);
+
+        insert(&parent);
+        assert!(insert(&orphan1).accepted.is_empty());
+        assert!(insert(&orphan2).accepted.is_empty());
+        assert_eq!(mining_manager.transaction_count(TransactionQuery::OrphansOnly), 2);
+
+        assert_eq!(insert(&replacement).removed.map(|x| x.id()), Some(parent.id()));
+        assert_eq!(mining_manager.transaction_count(TransactionQuery::OrphansOnly), 0, "orphans of a replaced transaction must go");
+
+        assert_eq!(insert(&missing).accepted.len(), 1, "no orphan spending the replaced transaction may be accepted");
+        assert_transaction_count(&mining_manager, 2, "the replacement and the formerly missing transaction are expected");
+    }
+
     fn validate_and_insert_mutable_transaction(
         mining_manager: &MiningManager,
         consensus: &dyn ConsensusApi,

@@ -228,21 +228,26 @@ impl OrphanPool {
         }
     }
 
-    pub(crate) fn remove_redeemers_of(&mut self, transaction_id: &TransactionId) -> RuleResult<Vec<MempoolTransaction>> {
-        self.get_redeemer_ids_in_pool(transaction_id).iter().map(|x| self.remove_single_orphan(x)).collect()
-    }
-
     pub(crate) fn update_orphans_after_transaction_removed(
         &mut self,
         removed_transaction: &MempoolTransaction,
         remove_redeemers: bool,
     ) -> RuleResult<Vec<MempoolTransaction>> {
         let removed_transaction_id = removed_transaction.id();
+        let mut outpoint = TransactionOutpoint::new(removed_transaction_id, 0);
         if remove_redeemers {
-            return self.remove_redeemers_of(&removed_transaction_id);
+            // SEDRA (upstream issue #1212): the removed transaction is not in the orphan pool, so its direct orphan redeemers
+            // are found by the outpoints they spend. An outpoint is spent by one orphan at most.
+            let mut removed_orphans = vec![];
+            for i in 0..removed_transaction.mtx.tx.outputs.len() {
+                outpoint.index = i as u32;
+                if let Some(orphan_id) = self.outpoint_orphan(&outpoint).map(|x| x.id()) {
+                    removed_orphans.extend(self.remove_orphan(&orphan_id, true, TxRemovalReason::Muted, "")?);
+                }
+            }
+            return Ok(removed_orphans);
         }
 
-        let mut outpoint = TransactionOutpoint::new(removed_transaction_id, 0);
         for i in 0..removed_transaction.mtx.tx.outputs.len() {
             outpoint.index = i as u32;
             if let Some(orphan) = self.outpoint_orphan_mut(&outpoint) {
