@@ -188,6 +188,10 @@ impl ConnectionManager {
                     connecting = false;
                     break;
                 };
+                // SEDRA: the address may have been banned since the iterator was created
+                if self.address_manager.lock().is_banned(net_addr.ip) {
+                    continue;
+                }
                 let socket_addr = SocketAddr::new(net_addr.ip.into(), net_addr.port).to_string();
                 debug!("Connecting to {}", &socket_addr);
                 addrs_to_connect.push(net_addr);
@@ -321,12 +325,13 @@ impl ConnectionManager {
         if self.ip_has_permanent_connection(ip).await {
             return;
         }
+        // SEDRA: ban first, so that a peer cannot reconnect while its connections are being closed
+        self.address_manager.lock().ban(ip.into());
         for peer in self.p2p_adaptor.active_peers() {
             if peer.net_address().ip() == ip {
                 self.p2p_adaptor.terminate(peer.key()).await;
             }
         }
-        self.address_manager.lock().ban(ip.into());
     }
 
     /// Returns whether the given address is banned.

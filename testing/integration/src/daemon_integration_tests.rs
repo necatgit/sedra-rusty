@@ -121,6 +121,62 @@ async fn daemon_mining_test() {
     }
 }
 
+/// SEDRA (upstream 2a47b249): a banned peer is disconnected and cannot connect again until it is unbanned
+///
+/// `cargo test --release --package kaspa-testing-integration --lib -- daemon_integration_tests::sedra_banned_peer_cannot_reconnect_test`
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sedra_banned_peer_cannot_reconnect_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    async fn wait_for_peers(client: &GrpcClient, count: usize, message: &'static str) {
+        let client = client.clone();
+        wait_for(
+            50,
+            100,
+            move || {
+                async fn has_peers(client: GrpcClient, count: usize) -> bool {
+                    client.get_connected_peer_info().await.unwrap().peer_info.len() == count
+                }
+                Box::pin(has_peers(client.clone(), count))
+            },
+            message,
+        )
+        .await;
+    }
+
+    let args = Args { simnet: true, unsafe_rpc: true, disable_upnp: true, ..Default::default() };
+    let total_fd_limit = 10;
+    let mut kaspad1 = Daemon::new_random_with_args(args.clone(), total_fd_limit);
+    let mut kaspad2 = Daemon::new_random_with_args(args, total_fd_limit);
+    let rpc_client1 = kaspad1.start().await;
+    let rpc_client2 = kaspad2.start().await;
+    let kaspad1_address = format!("127.0.0.1:{}", kaspad1.p2p_port);
+    let banned_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    rpc_client2.add_peer(kaspad1_address.clone().try_into().unwrap(), false).await.unwrap();
+    wait_for_peers(&rpc_client1, 1, "the nodes did not connect to each other").await;
+
+    // kaspad1 bans the inbound peer kaspad2
+    rpc_client1.ban(banned_ip.into()).await.unwrap();
+    wait_for_peers(&rpc_client1, 0, "the banned peer was not disconnected").await;
+    wait_for_peers(&rpc_client2, 0, "the banned peer did not notice the disconnection").await;
+
+    // The banned peer connects again
+    for _ in 0..3 {
+        rpc_client2.add_peer(kaspad1_address.clone().try_into().unwrap(), false).await.unwrap();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(rpc_client1.get_connected_peer_info().await.unwrap().peer_info.len(), 0, "a banned peer connected again");
+        }
+    }
+
+    // After the ban it is welcome again
+    rpc_client1.unban(banned_ip.into()).await.unwrap();
+    rpc_client2.add_peer(kaspad1_address.try_into().unwrap(), false).await.unwrap();
+    wait_for_peers(&rpc_client1, 1, "the unbanned peer could not connect").await;
+}
+
 /// `cargo test --release --package kaspa-testing-integration --lib -- daemon_integration_tests::daemon_utxos_propagation_test`
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn daemon_utxos_propagation_test() {

@@ -261,6 +261,13 @@ impl AddressManager {
             return;
         }
 
+        // SEDRA (upstream PR #1228, issue #1225): `ban` removes the address, so keep it out. Otherwise any peer could gossip it
+        // back and it would be dialed as an outbound peer.
+        if self.is_banned(address.ip) {
+            debug!("[Address manager] skipping banned address {}", address.ip);
+            return;
+        }
+
         // We mark `connection_failed_count` as 0 only after first success
         self.address_store.set(address, 1);
     }
@@ -522,6 +529,36 @@ mod address_store_with_cache {
         use kaspa_utils::networking::IpAddress;
         use rv::{dist::Uniform, misc::ks_test as one_way_ks_test, traits::Cdf};
         use std::net::{IpAddr, Ipv6Addr};
+
+        /// SEDRA (upstream PR #1228): a banned address must not come back through gossip, otherwise the connection manager
+        /// dials it as an outbound peer
+        #[test]
+        fn sedra_banned_address_is_not_added_back_test() {
+            let (_db_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+            let mut config = Config::new(SIMNET_PARAMS);
+            config.disable_upnp = true;
+            let (am, _) = AddressManager::new(Arc::new(config), db, Arc::new(TickService::default()));
+            let mut am = am.lock();
+
+            let banned = NetAddress::new(IpAddress::from_str("1.2.3.4").unwrap(), 22111);
+            let other = NetAddress::new(IpAddress::from_str("5.6.7.8").unwrap(), 22111);
+            am.add_address(banned);
+            am.ban(banned.ip);
+            assert!(am.get_all_addresses().is_empty());
+
+            // On any port, and also in the IPv4-mapped IPv6 form
+            am.add_address(banned);
+            am.add_address(NetAddress::new(banned.ip, 22112));
+            am.add_address(NetAddress::new(IpAddress::from_str("::ffff:1.2.3.4").unwrap(), 22111));
+            am.add_address(other);
+            assert_eq!(am.get_all_addresses(), vec![other]);
+            assert_eq!(am.iterate_prioritized_random_addresses(HashSet::new()).collect::<Vec<_>>(), vec![other]);
+
+            // An unbanned address is accepted again
+            am.unban(banned.ip);
+            am.add_address(banned);
+            assert_eq!(am.get_all_addresses().into_iter().collect::<HashSet<_>>(), HashSet::from([banned, other]));
+        }
 
         #[test]
         fn test_weighted_iterator() {
