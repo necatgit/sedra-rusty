@@ -6,7 +6,7 @@ moves Sedra to the Rust codebase. It is part of the
 [Sedra project](https://github.com/necatgit/sedra-project) (public since 2026-11-21); the reasoning is in its
 `research/0004-rust-path.md`.
 
-**Status: release 0.2.0 (2026-12-28): merged mining with Kaspa from DAA score 67,155,000 (about
+**Status: maintenance release 0.2.1, same consensus rules and scores as release 0.2.0 (2026-12-28): merged mining with Kaspa from DAA score 67,155,000 (about
 2027-01-14 12:03 UTC), self-parent ban from 66,982,200 (about 2027-01-12 12:00 UTC).** Release 0.1.1 (2026-11-14) has the
 consensus rules of sedrad v2.0.0 without merged mining and must be upgraded before the ban start. Testnet release
 0.2.0-testnet.1 (branch `release-0.2.0-testnet.1`, for the public testnet only; see "Public testnet kit" below).
@@ -112,6 +112,24 @@ as run with UPnP disabled) were merged together with the hardening changes on 20
 no longer underflows when trace logging is turned on after a subscription was created (upstream `3be6630f`, this part
 only; test `sedra_subscription_counter_does_not_underflow_test`). A node sets its log level once at start and was not
 affected; the test suite failed now and then, because tests share one process.
+
+**Maintenance release 0.2.1** (branch `release-0.2.1`, from the tag `sedra-v0.2.0`): mempool and P2P fixes. **No consensus
+change:** the activation score 67,155,000, the ban start 66,982,200 and every other parameter are those of 0.2.0, and both
+releases follow the same chain. The database format is unchanged, so an upgrade from 0.2.0 needs no new sync.
+
+| Fix | Upstream | Regression test |
+|---|---|---|
+| Mempool: the orphan pool and the transaction pool are kept consistent, and a transaction that does not fit into a full mempool is rejected | PR #1150 (open), found independently; the removal from both pools and the rejection are our additions | `sedra_transaction_pools_stay_disjoint_test`, `sedra_mempool_limits_stress_test` |
+| A banned peer cannot connect again (inbound) | `2a47b249` (part) | `sedra_banned_peer_cannot_reconnect_test` (two nodes) |
+| A banned address is not taken back from other peers or DNS seeders and not dialed (outbound); a ban is recorded before its connections are closed | PR #1228 (open), adapted | `sedra_banned_address_is_not_added_back_test` |
+| Transaction relay throttling (above 3,000 transactions per second) subtracted its samples in the wrong order and never limited requests; it also ends when the traffic stops | issue #1215 (open) | `sedra_throttled_request_limit_test`, `test_check_tx_throttling` |
+| Orphans of a replaced or evicted transaction are removed with it | issue #1212 (open) | `sedra_orphans_of_replaced_transaction_are_removed_test` |
+| The block cache counts transaction payloads in its memory budget | issue #1216 (open) | `sedra_block_body_mem_estimate_counts_payloads` |
+
+Not taken in 0.2.1: issue #1219 (the mempool accepts a child with an unmet relative lock on an unconfirmed parent; block
+validation rejects it, so only the mempool is affected) needs a change in the transaction validator shared with block
+validation, and this release leaves consensus code alone. PR #1221 (eviction does not cascade to high-priority children) is
+a change of eviction policy still under review upstream.
 
 From the back-port list (#29), the must-fix and should items were merged first. The optional back-ports below were
 merged after the seven-day run (M9), so that the run measured one version (tested on their branch: full suite 518
@@ -284,7 +302,7 @@ ban runs from genesis). Evidence in the project repository, `research/archive/20
 ## Releases
 
 `sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (`0.1.1` on `main`
-and `dev`; `0.2.0-testnet.1` on the testnet release branch; `0.2.0` on `release-0.2.0`). `kaspad --version`
+and `dev`; `0.2.0-testnet.1` on the testnet release branch; `0.2.0` on `release-0.2.0`; `0.2.1` on `release-0.2.1`). `kaspad --version`
 and the startup log show it with the upstream base and the commit, e.g. `0.1.0 (rusty-kaspa v1.0.1, commit
 9cb74efc1234)`. The P2P user agent stays the upstream `kaspad:1.0.1`, so the handshake with the Go nodes is unchanged.
 
