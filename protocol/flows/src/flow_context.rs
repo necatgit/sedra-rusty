@@ -739,6 +739,12 @@ impl FlowContext {
 #[async_trait]
 impl ConnectionInitializer for FlowContext {
     async fn initialize_connection(&self, router: Arc<Router>) -> Result<(), ProtocolError> {
+        // SEDRA (security back-port, upstream rusty-kaspa 2a47b249): a banned peer cannot connect. Only inbound connections are
+        // refused here: banned addresses are not dialed on their own, so an outbound peer was explicitly requested by the user.
+        if !router.is_outbound() && self.address_manager.lock().is_banned(router.net_address().ip().into()) {
+            return Err(ProtocolError::Other("peer is banned"));
+        }
+
         // Build the handshake object and subscribe to handshake messages
         let mut handshake = KaspadHandshake::new(&router);
 
