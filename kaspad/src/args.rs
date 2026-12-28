@@ -91,6 +91,10 @@ pub struct Args {
     pub disable_grpc: bool,
     pub ram_scale: f64,
     pub retention_period_days: Option<f64>,
+    /// SEDRA (M10, #13): DAA score from which merged mining is active, overriding the consensus parameters. Devnet
+    /// and testnet only (local end-to-end tests, private testnet dry runs, a testnet reset). Mainnet and simnet refuse
+    /// it; public testnet participants run the score built into the release and never set this.
+    pub aux_pow_activation_override: Option<u64>,
 }
 
 impl Default for Args {
@@ -142,6 +146,7 @@ impl Default for Args {
             disable_grpc: false,
             ram_scale: 1.0,
             retention_period_days: None,
+            aux_pow_activation_override: None,
         }
     }
 }
@@ -162,6 +167,12 @@ impl Args {
         config.externalip = self.externalip.map(|v| v.normalize(config.default_p2p_port()));
         config.ram_scale = self.ram_scale;
         config.retention_period_days = self.retention_period_days;
+
+        // SEDRA (M10, #13): parse() rejects the flag on mainnet and simnet
+        if let Some(daa_score) = self.aux_pow_activation_override {
+            assert!(self.devnet || self.testnet, "--aux-pow-activation-override is allowed only on devnet and testnet");
+            config.params.aux_pow_activation = kaspa_consensus_core::config::params::ForkActivation::new(daa_score);
+        }
 
         #[cfg(feature = "devnet-prealloc")]
         if let Some(num_prealloc_utxos) = self.num_prealloc_utxos {
@@ -380,6 +391,14 @@ a large RAM (~64GB) can set this value to ~3.0-4.0 and gain superior performance
                 .value_parser(clap::value_parser!(f64))
                 .help("The number of total days of data to keep.")
         )
+        .arg(
+            Arg::new("aux-pow-activation-override")
+                .long("aux-pow-activation-override")
+                .alias("devnet-aux-pow-activation")
+                .require_equals(true)
+                .value_parser(clap::value_parser!(u64))
+                .help("SEDRA: DAA score from which merged mining (SIP-0001) is active, overriding the network's built-in value. Devnet and testnet only, for local tests and private dry runs; a node with another value than the rest of the network splits off.")
+        )
         ;
 
     #[cfg(feature = "devnet-prealloc")]
@@ -461,6 +480,7 @@ impl Args {
             disable_grpc: arg_match_unwrap_or::<bool>(&m, "nogrpc", defaults.disable_grpc),
             ram_scale: arg_match_unwrap_or::<f64>(&m, "ram-scale", defaults.ram_scale),
             retention_period_days: m.get_one::<f64>("retention-period-days").cloned().or(defaults.retention_period_days),
+            aux_pow_activation_override: m.get_one::<u64>("aux-pow-activation-override").cloned().or(defaults.aux_pow_activation_override),
 
             #[cfg(feature = "devnet-prealloc")]
             num_prealloc_utxos: m.get_one::<u64>("num-prealloc-utxos").cloned(),
@@ -469,6 +489,34 @@ impl Args {
             #[cfg(feature = "devnet-prealloc")]
             prealloc_amount: arg_match_unwrap_or::<u64>(&m, "prealloc-amount", defaults.prealloc_amount),
         };
+
+        if let Some(daa_score) = args.aux_pow_activation_override {
+            if !(args.devnet || args.testnet) || args.simnet {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--aux-pow-activation-override is allowed only together with --devnet or --testnet\n",
+                ));
+            }
+            if args.testnet {
+                println!(
+                    "\nWARNING: --aux-pow-activation-override={daa_score} replaces this release's merged-mining activation on \
+                     testnet. A node with another activation than the rest of the network splits off. Use it only for a \
+                     private dry run.\n"
+                );
+            }
+        }
+
+        // SEDRA (#13): a testnet release must never run as a mainnet node by accident (mainnet is the default network)
+        if kaspa_core::kaspad_env::is_testnet_release() && !(args.testnet || args.devnet || args.simnet) {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "this is the testnet release {} of sedra-rusty: it runs only with --testnet (or --devnet, --simnet). \
+                     For Sedra mainnet use a mainnet release (tag sedra-vX.Y.Z without \"-testnet\").\n",
+                    kaspa_core::kaspad_env::sedra_release()
+                ),
+            ));
+        }
 
         if arg_match_unwrap_or::<bool>(&m, "enable-mainnet-mining", false) {
             println!("\nNOTE: The flag --enable-mainnet-mining is deprecated and defaults to true also w/o explicit setting\n")
@@ -574,3 +622,49 @@ fn arg_match_many_unwrap_or<T: Clone + Send + Sync + 'static>(m: &clap::ArgMatch
   -s, --service=                            Service command {install, remove, start, stop}
       --nogrpc                              Don't initialize the gRPC server
 */
+
+#[cfg(test)]
+mod sedra_aux_pow_flag_tests {
+    use super::*;
+    use kaspa_consensus_core::config::params::{ForkActivation, DEVNET_PARAMS, TESTNET_PARAMS};
+
+    fn applied(argv: &[&str], params: kaspa_consensus_core::config::params::Params) -> ForkActivation {
+        let args = Args::parse(argv.iter().copied()).unwrap();
+        let mut config = kaspa_consensus_core::config::Config::new(params);
+        args.apply_to_config(&mut config);
+        config.params.aux_pow_activation
+    }
+
+    #[test]
+    fn aux_pow_activation_override_only_on_devnet_and_testnet() {
+        assert_eq!(applied(&["kaspad", "--devnet", "--aux-pow-activation-override=5"], DEVNET_PARAMS), ForkActivation::new(5));
+        assert_eq!(applied(&["kaspad", "--testnet", "--aux-pow-activation-override=7"], TESTNET_PARAMS), ForkActivation::new(7));
+        // the old name of the flag still works (e2e harness, M10 step 5c)
+        assert_eq!(applied(&["kaspad", "--devnet", "--devnet-aux-pow-activation=5"], DEVNET_PARAMS), ForkActivation::new(5));
+
+        // mainnet and simnet refuse it, under either name
+        for flag in ["--aux-pow-activation-override=5", "--devnet-aux-pow-activation=5"] {
+            for net in [None, Some("--simnet")] {
+                let mut argv = vec!["kaspad"];
+                argv.extend(net);
+                argv.push(flag);
+                assert!(Args::parse(argv).is_err(), "{net:?} {flag}");
+            }
+        }
+
+        // without the flag the release's own activation applies
+        assert_eq!(applied(&["kaspad", "--devnet"], DEVNET_PARAMS), ForkActivation::never());
+        assert_eq!(applied(&["kaspad", "--testnet"], TESTNET_PARAMS), TESTNET_PARAMS.aux_pow_activation);
+    }
+
+    #[test]
+    fn testnet_release_refuses_mainnet() {
+        let testnet_release = kaspa_core::kaspad_env::is_testnet_release();
+        // mainnet is the default network: a testnet release refuses it, a mainnet release accepts it
+        assert_eq!(Args::parse(["kaspad"]).is_err(), testnet_release);
+        assert_eq!(Args::parse(["kaspad", "--utxoindex"]).is_err(), testnet_release);
+        for net in ["--testnet", "--devnet", "--simnet"] {
+            assert!(Args::parse(["kaspad", net]).is_ok(), "{net}");
+        }
+    }
+}

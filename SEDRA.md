@@ -6,7 +6,10 @@ moves Sedra to the Rust codebase. It is part of the
 [Sedra project](https://github.com/necatgit/sedra-project) (public since 2026-11-21); the reasoning is in its
 `research/0004-rust-path.md`.
 
-**Status: release 0.1.1 (2026-11-14), the same consensus rules as sedrad v2.0.0. Merged mining is not part of it.**
+**Status: release 0.2.0 (2026-12-28): merged mining with Kaspa from DAA score 67,155,000 (about
+2027-01-14 12:03 UTC), self-parent ban from 66,982,200 (about 2027-01-12 12:00 UTC).** Release 0.1.1 (2026-11-14) has the
+consensus rules of sedrad v2.0.0 without merged mining and must be upgraded before the ban start. Testnet release
+0.2.0-testnet.1 (branch `release-0.2.0-testnet.1`, for the public testnet only; see "Public testnet kit" below).
 
 ## Branches
 
@@ -82,9 +85,9 @@ as run with UPnP disabled) were merged together with the hardening changes on 20
 
 **Security back-ports from rusty-kaspa v2.3.0 (on `release-0.2.0` and `dev`, 2026-12-21):** upstream's security fix branch
 (after `68cf8a51`, 19 commits) was reviewed commit by commit for this v1.0.1 base. Each change is marked `SEDRA
-(security back-port, upstream …)` in the code; a regression test is named where the old code fails it. All eleven
-apply to `dev` as well (same v1.0.1 base and protocol v5 flows); the only difference is that `dev` has no
-merged-mining block-level rule, so the proof validation keeps `calc_block_level_check_pow` there.
+(security back-port, upstream …)` in the code; a regression test is named where the old code fails it. `dev` got the
+same eleven as `e3b92ab8`; since the merge of `release-0.2.0` (2026-12-28) both have the same code, with the
+merged-mining block-level rule in the proof validation.
 
 | Fix | Upstream commit | Taken | Regression test |
 |---|---|---|---|
@@ -107,6 +110,11 @@ merged-mining block-level rule, so the proof validation keeps `calc_block_level_
 | P2P reject messages without retry | `69a1a6f8` | not needed | our `Router::enqueue` uses `try_send` and never waits |
 | Test fix for an earlier regression | `ebbdb381` | not needed | test-only, for a test we do not have |
 
+**Also back-ported (on `release-0.2.0`, 2026-12-27):** the `UtxosChanged` subscription counter, used only for trace logging,
+no longer underflows when trace logging is turned on after a subscription was created (upstream `3be6630f`, this part
+only; test `sedra_subscription_counter_does_not_underflow_test`). A node sets its log level once at start and was not
+affected; the test suite failed now and then, because tests share one process.
+
 From the back-port list (#29), the must-fix and should items were merged first. The optional back-ports below were
 merged after the seven-day run (M9), so that the run measured one version (tested on their branch: full suite 518
 passed, 0 failed):
@@ -125,9 +133,160 @@ Both regression tests fail with the original code.
 fallback peers from sedrad; renaming binaries, crates and user-facing texts (the binary is still called `kaspad`);
 removing Kaspa-specific RPC data (mainnet timestamp samples).
 
+## Step 2: merged mining (branch `m10-auxpow`, not in `dev`)
+
+Work towards SIP-0001. Nothing of it is active; it lives only on this branch until the proposal is agreed.
+
+**Kaspa parents (M10 step 1).** `consensus/core/src/kaspa_parent.rs`. Kaspa's header hash is unchanged since
+v1.0.1 (version 2 headers compress the parents only for storage; the hash runs over the expanded parents), so a Kaspa
+parent header is a normal `Header` with expanded parents. Kaspa's coinbase, however, is a **version 1** transaction
+since Toccata (outputs carry a covenant flag, the mass is always committed), which this code base cannot represent,
+so it has its own type `KaspaParentCoinbase` with Kaspa's current hashing; an unknown future version is not hashed
+(merged mining pauses, native mining continues). `merkle_root_from_coinbase` folds the coinbase's Merkle branch.
+Tests in `consensus/src/processes/sedra_auxpow_parent_test.rs` against 20 consecutive real Kaspa mainnet blocks
+(`testing/integration/testdata/kaspa_mainnet_headers_v2.json.gz` from a Kaspa node's GetBlock,
+`kaspa_mainnet_coinbases_v1.json.gz` from api.kaspa.org): 20/20 header hashes and kHeavyHash checks, 20/20 coinbase
+hashes equal Kaspa's, 20/20 branches reach `hashMerkleRoot` (depths 0 to 3), plus negative cases. Removing the
+mass field, the covenant flag or the lock time from the hash, or accepting a future version, makes them fail.
+
+**The proof (M10 step 2).** `consensus/core/src/auxpow.rs`: `AuxPow` = Kaspa parent header + `KaspaParentCoinbase` +
+Merkle branch, Borsh-serializable, outside the Sedra header hash. Structural rules of SIP-0001 §4.1-§4.5 in
+`verify_binding`: branch at most 64 entries, proof at most 256 KiB, hashable coinbase, exactly one `SDM1` tag followed
+by the canonical base64url (no padding) encoding of `H("sedra_aux_bind1" || genesis || nonce-free header hash)`
+(block-hash hasher), the coinbase under the parent's `hash_merkle_root`, and the Sedra nonce equal to the first 8 bytes
+(LE) of the recomputed parent hash. `payload_carries_commitment` is the input for the self-parent ban (§4.5). Each
+failure has its own `AuxPowError`. Tests: commitment and base64url against values computed independently in Python,
+the tag rules, and a full proof built on a real Kaspa block with every single rule broken once; removing any of six
+rules (second tag, nonce, genesis, canonical encoding, branch limit, Merkle check) fails them. Not yet: the parent's
+work check against the Sedra target, the activation point, P2P/RPC transport (next steps).
+
+**The work check (M10 step 3).** `consensus/pow/src/auxpow.rs`: `verify_aux_pow` runs the binding checks, then the
+Kaspa parent's kHeavyHash against the **Sedra** target from the Sedra header's `bits` (the parent's own `bits` are not
+checked, §4.4). `check_pow_gated` is the dual-acceptance gate: native first, so a missing or bad proof never
+invalidates a natively valid block; the proof path only after activation (`AuxRule`). `calc_block_level_check_pow_gated`
+takes an aux block's level from the parent's work (§4.7); pruning-proof validation must use it with the same rule.
+Tests on a real Kaspa parent mined against a test target: accepted, insufficient work, wrong network, gate off,
+native first with a bad proof, block level. Removing any of six rules (work check, Sedra instead of parent target,
+native first, gate, level from the parent, binding) fails them. Not yet wired into the header pipeline (step 4).
+
+**The header field (M10 step 4a).** `Header::aux_pow: Option<Box<AuxPow>>`, outside the header hash, so the block hash
+does not depend on how the block was mined and a peer can strip the proof without changing the block's identity. A
+proof whose parent carries a proof is rejected (`NestedProof`). The header's memory estimate counts the proof. The header
+store format changed, so the DB version is now **5**: an older Rust-node database is deleted after confirmation (or
+`--yes`) and the node resyncs; the old 3-to-4 soft upgrade no longer applies.
+
+**Transport (M10 step 4b).** P2P: `BlockHeader.auxPow` (bytes, field 15 as in ZKas; older nodes ignore it). An unusable
+proof from a peer (too large, undecodable, nested, branch too long) is dropped and the header kept, so a relay cannot
+kill a natively valid block or a sync batch; a block that needed the proof then fails PoW, which is not cached as
+invalid. RPC: the mining header `RpcRawHeader.auxPow` (hex, gRPC field 16 as in ZKas, wRPC format 2 with format 1 still
+accepted, JSON may omit it) so a pool submits a merged-mined block through the normal `submitBlock`; a bad proof there is
+an error the pool sees. The query header (`getBlock`) carries no proof, as in ZKas.
+
+**Activation and wiring (M10 step 4c).** `Params::aux_pow_activation` (DAA score; `never` on every network until the
+score is agreed with the Sedra team after a public testnet). Header validation runs `check_pow_gated` with the header's
+claimed DAA score; pruning-proof build, apply and validate derive levels through the same gate (§4.7). Self-parent ban
+(§4.5): from `coinbase_commitment_ban_activation()` = activation minus `2 * finality_depth` (about 2 days on mainnet,
+decided 2026-11-10 as in ZKas) a coinbase with an `SDM1` commitment is invalid
+(`CoinbaseCarriesMergeMiningCommitment`), so Go nodes must be replaced before the ban starts, not at activation.
+Consensus tests on simnet with real PoW: a stripped proof fails PoW without blacklisting the block and the same block
+with the proof is accepted (the header store keeps it); a proof for another block fails; before activation the proof
+is ignored and the ban is off; the ban rejects a natively valid block after its start; pruning-proof levels follow the
+parent's work after activation only.
+
+**Fuzzing and two-node test (M10 step 5a/5b).** Deterministic fuzz tests (no new dependencies) drive mutated and
+random proofs through the decoder, the structural and binding checks, the PoW gate and the P2P and RPC conversions: no
+panic, P2P never rejects a header, RPC answers ok or error. The only freedom fuzzing found is the parent header cached
+hash field, which no rule reads; both decode edges now replace it with the recomputed hash.
+`testing/integration` `sedra_auxpow_sync_tests`: node A (simnet, real PoW, small pruning depths) mines 240 valid blocks, every second one
+merged-mined; node B accepts all of them through the P2P header conversion; a fresh node validates A's pruning proof
+(319 merged-mined headers in 9 levels); a node without merged mining rejects the merged-mined block and the proof
+(`PruningProofWrongBlockLevel`, the ZKas sync bug class).
+
+**End-to-end test with a pool (M10 step 5c).** `--devnet-aux-pow-activation=<DAA score>` sets
+`aux_pow_activation` on devnet only (the node refuses to start with it on any other network). With it, two devnet
+nodes, two upstream Kaspa devnet nodes as the parent, the pool software Miningcore and a CPU stratum miner ran
+locally: 401 of 401 merged-mined blocks accepted, relayed to the second node, credited to the miner's Sedra address
+(harness: `tools/e2e-merged-mining/` in the project repository).
+
+Wallets: the Go wallet daemon `sedrawallet` from sedrad v2.0.0 works against this node (tested 2026-11-10 on a
+local devnet: balance, CLI send, and the daemon's `Send` as pool software pays out; amounts and fees exact). Start
+the node with `--utxoindex` and point the wallet's `--rpcserver` at it; the wallet itself stays unchanged.
+
+## Public testnet kit (#13, SIP-0003; branch `testnet-kit`, from `m10-auxpow` with `dev` merged in)
+
+**Running since 2026-11-27 10:00 UTC** (chain started from genesis on time; start report: sedra-project `updates/2026-11-27-testnet-chain-started.md`). The Sedra team agreed on 2026-11-24 (SIP-0003 Q51; with a fresh chain Q52 is no longer
+a condition), the release `sedra-v0.2.0-testnet.1` (below) was published as a pre-release on 2026-11-25 after a
+rehearsal on the real hosts, and the start, Tue 2026-12-01, was announced by the Sedra team on 2026-11-26. The chain
+itself started from genesis on 2026-11-27 10:00 UTC (decided 2026-11-26, same release and heights), so merged mining
+activates about 2026-12-01
+([sedra-project#13](https://github.com/necatgit/sedra-project/issues/13#issuecomment-7192048626)). Guide, runbook and report template
+are in the project repository under `testnet/`.
+
+- **Activation switch.** `--devnet-aux-pow-activation` is now `--aux-pow-activation-override=<DAA score>` (old name
+  kept as an alias), allowed on devnet and testnet, refused on mainnet and simnet, with a warning on testnet. The
+  public testnet release carries its score in `TESTNET_PARAMS.aux_pow_activation` (345,600 in `0.2.0-testnet.1`, below); the override is for private
+  dry runs. Test: `kaspad` `sedra_aux_pow_flag_tests`.
+- **Kaspa testnet-10 parents.** The testnet's parent network is Kaspa testnet-10 (SIP-0003 §4.1).
+  `testing/integration/testdata/kaspa_tn10_*_v*.json.gz`: 20 consecutive chain blocks from api-tn10.kaspa.org
+  (kaspad 2.1.0, header version 2, coinbase version 1, fetched 2026-11-19 UTC). `sedra_kaspa_tn10_parent_hashing_test`:
+  20/20 header hashes and kHeavyHash, 20/20 coinbase hashes, Merkle branches of depth 0 to 6 reach the root.
+  `sedra_auxpow_on_real_kaspa_tn10_parent_test`: a whole proof on a real TN10 parent binds to the Sedra testnet
+  genesis and fails against the mainnet genesis.
+- **Tools and configs** in `contrib/testnet/` (see its README): a native CPU miner (`--sdm1` for the self-parent-ban
+  test), a monitor that classifies every block as native or merged-mined and checks that all nodes have the same
+  chain (Go nodes through `sedractl`, because this node's gRPC client gets no answer from Go sedrad v2.0.0), a
+  summary script, a faucet script, systemd units, the testnet Miningcore config and dry-run scripts.
+
+Full test suite (2026-11-20, tree of commit `3c06131b`): 112 suites, 561 passed, 0 failed, 25 ignored.
+
+**Testnet release 0.2.0-testnet.1** (branch `release-0.2.0-testnet.1`, from `testnet-kit` with `main` merged in, so
+both signed mainnet releases are ancestors; tag `sedra-v0.2.0-testnet.1`, never merged into `main`):
+
+- `TESTNET_PARAMS.aux_pow_activation = 345,600` (`TESTNET_AUX_POW_ACTIVATION_DAA_SCORE`): a fresh `sedra-testnet-10`
+  chain from genesis (DAA score 0), activation after 4 x 86,400 DAA (about four days at one block per second), so the
+  self-parent ban starts at 172,800 (about day 2). The scores count from genesis, so they hold whenever the chain is
+  started. Method: project repository `testnet/RUNBOOK.md` 3.1. Mainnet, devnet and simnet stay `never`.
+- `sedra_release()` = `0.2.0-testnet.1`; `kaspad --version` prints it. A testnet release refuses to start on mainnet
+  (the default network): `kaspad` without `--testnet`, `--devnet` or `--simnet` exits with an error
+  (`is_testnet_release()` in `core/src/kaspad_env.rs`, check in `kaspad/src/args.rs`).
+- Tests: `sedra_auxpow_testnet_release_activation_test` (the release's scores and both boundaries, score - 1 and
+  score), `sedra_auxpow_activation_boundary_test` and `sedra_auxpow_ban_boundary_test` (the same boundaries through
+  the real pipeline: a merged-mined block one DAA below the activation fails, at it passes; an `SDM1` coinbase one
+  below the ban start passes, at it fails), `testnet_release_refuses_mainnet`, `testnet_releases_are_recognised`.
+
+**Mainnet release 0.2.0** (#31; branch `release-0.2.0`, cut 2026-12-19 from `release-0.2.0-testnet.1` with `dev`
+(`df74fb6d`, `--version`/`--help` exit 0) and `testnet-kit` (kit and status-page fixes from the testnet, all under
+`contrib/testnet/`) merged in; tag `sedra-v0.2.0` on the merge into `main`, 2026-12-28):
+
+- `MAINNET_PARAMS.aux_pow_activation` comes from ONE constant, `MAINNET_AUX_POW_ACTIVATION_DAA_SCORE` in
+  `consensus/core/src/config/params.rs`. It is **67,155,000**, set in the release commit:
+  D0 = 65,624,994 read 2026-12-27 18:30:15 UTC from api.sedracoin.com (public API node of the Sedra team), cross-checked with this project's public node; rate 0.99869 DAA/s measured from DAA 65,363,114 at 2026-12-24 17:39:48 UTC (Thu) and DAA 65,624,993 at 2026-12-27 18:30:12 UTC (Sun); target 2027-01-14 12:00 UTC; score = D0 + rate x (target - T0) = 67,154,766.5, rounded up to 67,155,000; ban start = 67,155,000 - 172,800 = 66,982,200. The self-parent ban starts at score - 172,800 (2 x finality depth 86,400). Testnet keeps
+  345,600; devnet and simnet stay `never`.
+- `sedra_release()` = `0.2.0`, so the binary runs on mainnet (no `-testnet` refusal).
+- Tests: `sedra_mainnet_release_activation_test` (mainnet takes its activation only from the constant; with a score set,
+  both boundaries and the ban start at score - 172,800), and the release gate `sedra_mainnet_release_gate` (ignored in
+  the normal suite; run with `--ignored` before tagging, it fails while the score is the placeholder).
+
+**Dry run 2026-11-20** (sedra-dev, loopback only, `--aux-pow-activation-override=4000`): two Sedra testnet nodes, an
+unmodified Go sedrad v2.0.0 `--testnet`, a private Kaspa testnet-10 chain (upstream kaspad 2.1.0) as the parent,
+Miningcore through SSH tunnels and a stratum CPU miner. The first merged-mined block came at DAA 4000 exactly; the
+pool's candidates were rejected before it and accepted from it on (176 merged-mined and 232 native blocks after
+activation in the monitor by 00:12 UTC; 131 Sedra blocks credited to the miner's `a=` address in the pool's database
+at 00:11 UTC). The second node never missed a reference chain block. The Go node
+followed until DAA 4000, then rejected the first merged-mined block (`ErrInvalidPoW`) and disconnected from the Rust
+peer. A block whose own coinbase carries an `SDM1` commitment was rejected, the same block without it accepted. A
+fresh node started after activation synced from scratch (4,217 headers and blocks, merged-mined ones included) and
+reached the same sink. Go sedrawallet sent and received; `faucet.sh` worked.
+Found and fixed in the kit: Miningcore must get the testnet `genesisHash` (its default is mainnet's); Miningcore
+refuses a `sedratest:` address when the parent is a Kaspa devnet, so the dry-run parent is a Kaspa testnet; a node
+started with `--connect` accepts no inbound peers. Not covered: pool payouts, a pruning proof with merged-mined
+headers (the chain was shorter than the pruning depth), the ban start before activation (with a score of 4000 the
+ban runs from genesis). Evidence in the project repository, `research/archive/2026-11-20-0013-testnet-dryrun.md`.
+
 ## Releases
 
-`sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (currently `0.1.1`). `kaspad --version`
+`sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (`0.1.1` on `main`
+and `dev`; `0.2.0-testnet.1` on the testnet release branch; `0.2.0` on `release-0.2.0`). `kaspad --version`
 and the startup log show it with the upstream base and the commit, e.g. `0.1.0 (rusty-kaspa v1.0.1, commit
 9cb74efc1234)`. The P2P user agent stays the upstream `kaspad:1.0.1`, so the handshake with the Go nodes is unchanged.
 

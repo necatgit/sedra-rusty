@@ -1,0 +1,34 @@
+# SEDRA (#13): rebuilds the public status page (contrib/testnet/status_page.py) from the monitor's CSV files.
+# Called every minute by sedra-testnet-status.timer. Runs on the monitor host (at home); --publish copies the page to
+# the public web host (the VPS, testnet.puddlepool.com) with a key that the VPS restricts to its web directory
+# (README.md, "Status page"). Without --publish, any static web server on this host can serve /var/www/sedra-testnet.
+# Fill in the seed addresses, the pool and the VPS at launch. reports.py (12-hour reports) must sit next to
+# status_page.py; --pool-api reads the testnet pool's local API (read only) for the reports' share counts. Needs Python 3.12 or newer, and rsync for --publish.
+# 2026-11-27, public testnet (corrected the same day; an earlier note said seed2 only): --seed puddlepool.com:22211
+# --seed 62.83.121.25:22211 --pool stratum+tcp://puddlepool.com:15555. seed1 and the pool only by the name
+# puddlepool.com, never by IP or another host name.
+[Unit]
+Description=Sedra public testnet status page
+After=sedra-testnet-monitor.service sedra-testnet-link.service
+
+[Service]
+Type=oneshot
+User=sedra
+# rsync goes over the persistent connection of sedra-testnet-link.service; without a live master nothing is pushed
+Environment="STATUS_PUSH_SOCKET=/var/lib/sedra-testnet-link/link.sock"
+Environment="RSYNC_RSH=ssh -S /var/lib/sedra-testnet-link/link.sock -o ControlMaster=no -o BatchMode=yes"
+ExecStart=/usr/bin/python3 /opt/sedra-testnet/status_page.py /var/lib/sedra-testnet-monitor --out /var/www/sedra-testnet \
+  --activation 345600 --old old-go --seed <seed1>:22211 --seed <seed2>:22211 --pool stratum+tcp://<pool-host>:15555 \
+  --software "seed1=sedra-rusty 0.2.0-testnet.1 (Rust)" --software "seed2=sedra-rusty 0.2.0-testnet.1 (Rust)" \
+  --software "old-go=Go sedrad v2.0.0" --about "seed1=public seed, mines" --about "seed2=independent public seed" \
+  --about "old-go=unchanged control node" --start-time 2026-11-27T10:00:00Z \
+  --report-url https://github.com/necatgit/sedra-project/issues/13 --criteria /etc/sedra-testnet/criteria.json \
+  --pool-api http://127.0.0.1:4100 --pool-id kas-tn10-sdr-testnet --own /etc/sedra-testnet/own.json \
+  --publish testnetlink@<vps>:/
+Nice=10
+MemoryMax=256M
+TimeoutStartSec=50
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/www/sedra-testnet
