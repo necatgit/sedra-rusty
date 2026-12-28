@@ -87,6 +87,9 @@ from the published one.
   Podman 4.9.3 (WSL) and Ubuntu 26.04 with Podman 5.7.0 (a VM): identical `SHA256SUMS` (archive `04cd6669…`, binary
   `3113bfe4…`). In 0.1.0 the script ended with exit code 1 after a complete build, because its last step,
   `kaspad --version`, exits with 1 after printing (upstream behaviour); fixed in 0.1.1.
+- 2026-12-27, tag `sedra-v0.2.0` (`c0b5888b`): `build-in-docker.sh` on the same two kinds of machine (Ubuntu 24.04 with
+  Podman 4.9.3, WSL, 332 s; Ubuntu 26.04 with Podman 5.7.0, a VM, 677 s) and once more on the first from the signed tag:
+  identical `SHA256SUMS` (archive `4bb39f09…`, binary `87024e5a…`).
 
 ## Testnet releases
 
