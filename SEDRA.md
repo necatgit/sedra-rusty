@@ -303,8 +303,8 @@ ban runs from genesis). Evidence in the project repository, `research/archive/20
 
 ## Releases
 
-`sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (`0.1.1` on `main`
-and `dev`; `0.2.0-testnet.1` on the testnet release branch; `0.2.0` on `release-0.2.0`; `0.2.1` on `release-0.2.1`). `kaspad --version`
+`sedra_release()` in `core/src/kaspad_env.rs` holds the release of this node (`0.2.1` on `main`,
+`dev` and `release-0.2.1`; `0.2.0` on `release-0.2.0`; `0.2.0-testnet.1` on the testnet release branch). `kaspad --version`
 and the startup log show it with the upstream base and the commit, e.g. `0.1.0 (rusty-kaspa v1.0.1, commit
 9cb74efc1234)`. The P2P user agent stays the upstream `kaspad:1.0.1`, so the handshake with the Go nodes is unchanged.
 

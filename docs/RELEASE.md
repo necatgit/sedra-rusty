@@ -90,6 +90,9 @@ from the published one.
 - 2026-12-27, tag `sedra-v0.2.0` (`c0b5888b`): `build-in-docker.sh` on the same two kinds of machine (Ubuntu 24.04 with
   Podman 4.9.3, WSL, 332 s; Ubuntu 26.04 with Podman 5.7.0, a VM, 677 s) and once more on the first from the signed tag:
   identical `SHA256SUMS` (archive `4bb39f09…`, binary `87024e5a…`).
+- 2026-12-28, tag `sedra-v0.2.1` (`e28d79c5`): `build-in-docker.sh` on the same two kinds of machine (Ubuntu 24.04 with
+  Podman 4.9.3, Ubuntu 26.04 with Podman 5.7.0): identical `SHA256SUMS`, and identical again when built from the signed
+  tag in a fresh clone on the first machine. The checksums are in the tag message.
 
 ## Testnet releases
 
