@@ -16,7 +16,11 @@ impl Mempool {
         extra_info: &str,
     ) -> RuleResult<()> {
         if self.orphan_pool.has(transaction_id) {
-            return self.orphan_pool.remove_orphan(transaction_id, true, reason, extra_info).map(|_| ());
+            if !self.transaction_pool.has(transaction_id) {
+                return self.orphan_pool.remove_orphan(transaction_id, true, reason, extra_info).map(|_| ());
+            }
+            // SEDRA: clean both pools
+            self.orphan_pool.remove_orphan(transaction_id, remove_redeemers, TxRemovalReason::Muted, "")?;
         }
 
         if !self.transaction_pool.has(transaction_id) {

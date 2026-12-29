@@ -135,15 +135,8 @@ impl RelayTransactionsFlow {
         // by another peer
         let transaction_ids = self.ctx.mining_manager().clone().unknown_transactions(transaction_ids).await;
         let mut requests = Vec::new();
-        let snapshot_delta = curr_snapshot - &self.ctx.mining_manager().clone().p2p_tx_count_sample();
-
-        // To reduce the P2P TPS to below the threshold, we need to request up to a max of
-        // whatever the balances overage. If MAX_TPS_THRESHOLD is 3000 and the current TPS is 4000,
-        // then we can only request up to 2000 (MAX - (4000 - 3000)) to average out into the threshold.
-        let curr_p2p_tps = 1000 * snapshot_delta.low_priority_tx_counts / (snapshot_delta.elapsed_time.as_millis().max(1) as u64);
-        let overage = if should_throttle && curr_p2p_tps > MAX_TPS_THRESHOLD { curr_p2p_tps - MAX_TPS_THRESHOLD } else { 0 };
-
-        let limit = MAX_TPS_THRESHOLD.saturating_sub(overage);
+        let next_snapshot = self.ctx.mining_manager().clone().p2p_tx_count_sample();
+        let limit = throttled_request_limit(should_throttle, curr_snapshot, &next_snapshot);
 
         for transaction_id in transaction_ids {
             if let Some(req) = self.ctx.try_adding_transaction_request(transaction_id) {
@@ -302,6 +295,21 @@ impl RequestTransactionsFlow {
     }
 }
 
+/// Returns the max number of transactions to request from a peer at once.
+///
+/// To reduce the P2P TPS to below the threshold, we need to request up to a max of
+/// whatever the balances overage. If MAX_TPS_THRESHOLD is 3000 and the current TPS is 4000,
+/// then we can only request up to 2000 (MAX - (4000 - 3000)) to average out into the threshold.
+///
+/// SEDRA (upstream issue #1215): the older sample is subtracted from the newer one. It was the other way round, which
+/// always gave zero, so the limit never applied.
+fn throttled_request_limit(should_throttle: bool, curr_snapshot: &P2pTxCountSample, next_snapshot: &P2pTxCountSample) -> u64 {
+    let snapshot_delta = next_snapshot - curr_snapshot;
+    let curr_p2p_tps = 1000 * snapshot_delta.low_priority_tx_counts / (snapshot_delta.elapsed_time.as_millis().max(1) as u64);
+    let overage = if should_throttle && curr_p2p_tps > MAX_TPS_THRESHOLD { curr_p2p_tps - MAX_TPS_THRESHOLD } else { 0 };
+    MAX_TPS_THRESHOLD.saturating_sub(overage)
+}
+
 /// If in the last 10 seconds we exceeded the TPS threshold, we will throttle tx relay
 fn check_tx_throttling(throttling_state: &mut ThrottlingState, next_snapshot: P2pTxCountSample) {
     let snapshot_delta = &next_snapshot - &throttling_state.curr_snapshot;
@@ -317,6 +325,10 @@ fn check_tx_throttling(throttling_state: &mut ThrottlingState, next_snapshot: P2
             warn!("P2P tx relay threshold back to normal. Current: {}, Max: {}", tps, MAX_TPS_THRESHOLD);
             throttling_state.should_throttle = false;
         }
+    } else if throttling_state.should_throttle && !snapshot_delta.elapsed_time.is_zero() {
+        // SEDRA (upstream issue #1215): no transaction at all is below the threshold as well
+        warn!("P2P tx relay threshold back to normal. Current: 0, Max: {}", MAX_TPS_THRESHOLD);
+        throttling_state.should_throttle = false;
     }
 }
 
@@ -371,5 +383,27 @@ mod tests {
         elapsed_time += 1000;
         check_tx_throttling(&mut throttling_state, create_snapshot(p2p_tx_counts, elapsed_time));
         assert!(!throttling_state.should_throttle);
+
+        // SEDRA: go above the threshold again, then no transactions at all
+        p2p_tx_counts += MAX_TPS_THRESHOLD + 1;
+        elapsed_time += 1000;
+        check_tx_throttling(&mut throttling_state, create_snapshot(p2p_tx_counts, elapsed_time));
+        assert!(throttling_state.should_throttle);
+        elapsed_time += 10_000;
+        check_tx_throttling(&mut throttling_state, create_snapshot(p2p_tx_counts, elapsed_time));
+        assert!(!throttling_state.should_throttle);
+    }
+
+    /// SEDRA (upstream issue #1215)
+    #[test]
+    fn sedra_throttled_request_limit_test() {
+        let base = create_snapshot(10_000, 10_000);
+        let after_one_second = |tx_count| create_snapshot(10_000 + tx_count, 11_000);
+        // Not throttling, or throttling but below the threshold
+        assert_eq!(throttled_request_limit(false, &base, &after_one_second(4000)), MAX_TPS_THRESHOLD);
+        assert_eq!(throttled_request_limit(true, &base, &after_one_second(MAX_TPS_THRESHOLD)), MAX_TPS_THRESHOLD);
+        // The overage is subtracted, down to zero
+        assert_eq!(throttled_request_limit(true, &base, &after_one_second(4000)), 2000);
+        assert_eq!(throttled_request_limit(true, &base, &after_one_second(6500)), 0);
     }
 }

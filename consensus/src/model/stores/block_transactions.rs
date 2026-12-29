@@ -27,7 +27,10 @@ struct BlockBody(Arc<Vec<Transaction>>);
 impl MemSizeEstimator for BlockBody {
     fn estimate_mem_bytes(&self) -> usize {
         const NORMAL_SIG_SIZE: usize = 66;
-        let (inputs, outputs) = self.0.iter().fold((0, 0), |(ins, outs), tx| (ins + tx.inputs.len(), outs + tx.outputs.len()));
+        // SEDRA (upstream issue #1216): payloads are counted too, they can be most of a block
+        let (inputs, outputs, payload_bytes) = self.0.iter().fold((0, 0, 0), |(ins, outs, payloads), tx| {
+            (ins + tx.inputs.len(), outs + tx.outputs.len(), payloads + tx.payload.len())
+        });
         // TODO: consider tracking transactions by bytes accurately (preferably by saving the size in a field)
         // We avoid zooming in another level and counting exact bytes for sigs and scripts for performance reasons.
         // Outliers with longer signatures are rare enough and their size is eventually bounded by mempool standards
@@ -35,6 +38,7 @@ impl MemSizeEstimator for BlockBody {
         // A similar argument holds for spk within outputs, but in this case the constant is already counted through the SmallVec used within.
         inputs * (size_of::<TransactionInput>() + NORMAL_SIG_SIZE)
             + outputs * size_of::<TransactionOutput>()
+            + payload_bytes
             + self.0.len() * size_of::<Transaction>()
             + size_of::<Vec<Transaction>>()
             + size_of::<Self>()
@@ -91,5 +95,18 @@ impl BlockTransactionsStore for DbBlockTransactionsStore {
 
     fn delete(&self, hash: Hash) -> Result<(), StoreError> {
         self.access.delete(DirectDbWriter::new(&self.db), hash)
+    }
+}
+
+#[cfg(test)]
+mod sedra_backport_tests {
+    use super::*;
+    use kaspa_consensus_core::subnets::SUBNETWORK_ID_NATIVE;
+
+    /// SEDRA (upstream issue #1216): the cache budget must count transaction payloads
+    #[test]
+    fn sedra_block_body_mem_estimate_counts_payloads() {
+        let body = |payload| BlockBody(Arc::new(vec![Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_NATIVE, 0, payload)]));
+        assert_eq!(body(vec![1; 90_000]).estimate_mem_bytes(), body(vec![]).estimate_mem_bytes() + 90_000);
     }
 }

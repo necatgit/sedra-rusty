@@ -14,7 +14,7 @@ use kaspa_consensus_core::{
     constants::UNACCEPTED_DAA_SCORE,
     tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
 };
-use kaspa_core::{debug, info};
+use kaspa_core::{debug, info, warn};
 
 impl Mempool {
     pub(crate) fn pre_validate_and_populate_transaction(
@@ -113,15 +113,24 @@ impl Mempool {
                 .fetch_add(transaction_pool_len_before.saturating_sub(self.transaction_pool.len()) as u64, Ordering::Relaxed);
         }
 
-        assert!(
-            self.transaction_pool.len() < self.config.maximum_transaction_count
-                && self.transaction_pool.get_estimated_size() + transaction_size <= self.config.mempool_size_limit,
-            "Transactions in mempool: {}, max: {}, mempool bytes size: {}, max: {}",
-            self.transaction_pool.len() + 1,
-            self.config.maximum_transaction_count,
-            self.transaction_pool.get_estimated_size() + transaction_size,
-            self.config.mempool_size_limit,
-        );
+        // SEDRA: reject the transaction if there is no room for it
+        if self.transaction_pool.len() >= self.config.maximum_transaction_count
+            || self.transaction_pool.get_estimated_size() + transaction_size > self.config.mempool_size_limit
+        {
+            warn!(
+                "Rejecting transaction {}: evictions did not make enough room (transactions in mempool: {}, max: {}, mempool bytes size: {}, max: {})",
+                transaction_id,
+                self.transaction_pool.len() + 1,
+                self.config.maximum_transaction_count,
+                self.transaction_pool.get_estimated_size() + transaction_size,
+                self.config.mempool_size_limit,
+            );
+            return Err(RuleError::RejectMempoolIsFull);
+        }
+
+        // SEDRA: an accepted transaction is no longer an orphan. Its orphan redeemers are kept, the caller tries to unorphan
+        // them once this transaction is accepted.
+        self.orphan_pool.remove_orphan(&transaction_id, false, TxRemovalReason::Unorphaned, "")?;
 
         // Add the transaction to the mempool as a MempoolTransaction and return a clone of the embedded Arc<Transaction>
         let accepted_transaction = self
